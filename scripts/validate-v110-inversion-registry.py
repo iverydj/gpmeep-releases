@@ -1472,7 +1472,7 @@ def _verify_typed_evidence(
                         "acknowledgement_scope_digest"
                     ),
                     "recommendation_policy_version": (
-                        "gpmeep-v110-explicit-backend-guard-v24"
+                        "gpmeep-v110-explicit-backend-guard-v32"
                     ),
                     "mpi_topology_digest": reuse_identity.get(
                         "mpi_topology_digest"

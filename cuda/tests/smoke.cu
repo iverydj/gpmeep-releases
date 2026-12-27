@@ -1215,15 +1215,16 @@ bool run_lorentzian_case(int offdiagonal_count, bool drude,
   index_space.coefficient2_start = -1;
 
   meep_cuda::detail::lorentzian_coefficients_fp32 coefficients = {
-      0.93f, 0.89f, 0.08f, drude ? 0.0f : 0.08f};
+      0.93f, 0.89f, 0.08f, drude ? 0.0f : 0.08f,
+      0.1723f, drude ? 0.0f : 0.0744f, 0.0744f};
   if (coefficient_edge == 1)
-    coefficients.gamma_inverse =
+    (increment_state ? coefficients.kappa : coefficients.gamma_inverse) =
         std::numeric_limits<float>::infinity();
   else if (coefficient_edge == 2)
-    coefficients.omega_dt_squared =
+    (increment_state ? coefficients.ce : coefficients.omega_dt_squared) =
         std::numeric_limits<float>::quiet_NaN();
   else if (coefficient_edge == 3)
-    coefficients.gamma_inverse = -1.0f;
+    (increment_state ? coefficients.ce : coefficients.gamma_inverse) = -1.0f;
   std::vector<float> reference_polarization = polarization;
   std::vector<float> reference_previous = previous;
   for (const std::ptrdiff_t i : indices) {
@@ -1278,7 +1279,8 @@ bool run_lorentzian_case(int offdiagonal_count, bool drude,
       coefficients.omega_dt_squared_denominator,
       zero_state_elision
           ? meep_cuda::lorentzian_elide_bit_identical_positive_zero_fp32
-          : 0U};
+          : 0U,
+      coefficients.kappa, coefficients.cp, coefficients.ce};
   float *device_p = static_cast<float *>(device_polarization.get());
   float *device_state = static_cast<float *>(device_previous.get());
   const float *device_w = static_cast<const float *>(device_field.get());
@@ -1385,7 +1387,7 @@ bool run_lorentzian_case(int offdiagonal_count, bool drude,
 }
 
 bool run_gyrotropic_case(int model, int transverse_count,
-                         bool negative_strides) {
+                         bool negative_strides, bool increment_state) {
   constexpr std::size_t array_size = 4096;
   constexpr std::size_t count = 2048;
   const std::ptrdiff_t field_stride = negative_strides ? -1 : 1;
@@ -1434,7 +1436,11 @@ bool run_gyrotropic_case(int model, int transverse_count,
       0.14f,
       0.031f,
       0.008f,
-      0.052f};
+      0.052f,
+      increment_state};
+  coefficients.increment = meep_cuda::detail::make_gyrotropic_increment_coefficients<float>(
+      1.0, 0.0427474, 0.0005, 0.09, 0.07, 0.12,
+      model == meep_cuda::detail::gyrotropic_drude_fp32);
   std::vector<float> reference_polarization0 = polarization0;
   std::vector<float> reference_polarization1 = polarization1;
   std::vector<float> reference_polarization2 = polarization2;
@@ -1494,10 +1500,14 @@ bool run_gyrotropic_case(int model, int transverse_count,
       coefficients.omega_dt,
       coefficients.gamma_dt,
       coefficients.alpha_half,
-      coefficients.drive_dt};
+      coefficients.drive_dt,
+      coefficients.increment_state};
   for (int entry = 0; entry < 9; ++entry) {
     material.inverse[entry] = coefficients.inverse[entry];
     material.gyro[entry] = coefficients.gyro[entry];
+    material.kappa[entry] = coefficients.increment.kappa[entry];
+    material.cp[entry] = coefficients.increment.cp[entry];
+    material.ce[entry] = coefficients.increment.ce[entry];
   }
   meep_cuda::update_gyrotropic_structured_fp32(
       static_cast<float *>(device_polarization0.get()),
@@ -5093,12 +5103,14 @@ int main() {
          ++transverse_count)
       for (int negative_strides = 0; negative_strides < 2;
            ++negative_strides)
-        if (!run_gyrotropic_case(
-                model, transverse_count, negative_strides != 0)) {
-          std::cerr << "FAIL: CUDA FP32 gyrotropic update differs from the "
-                       "CPU reference\n";
-          return 1;
-        }
+        for (bool increment_state : {false, true})
+          if (!run_gyrotropic_case(
+                  model, transverse_count, negative_strides != 0,
+                  increment_state)) {
+            std::cerr << "FAIL: CUDA FP32 gyrotropic update differs from the "
+                         "CPU reference\n";
+            return 1;
+          }
 
   if (!run_multilevel_case()) {
     std::cerr << "FAIL: CUDA FP32 multilevel population/polarization update "

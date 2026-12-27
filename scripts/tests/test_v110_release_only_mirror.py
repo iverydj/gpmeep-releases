@@ -3196,7 +3196,7 @@ print(json.dumps({'schema':'gpmeep-v110-final-release-v1','state':'PASS','receip
                 repo=prior, tag="v1.0.3", release_directory=evidence,
             )
 
-        # The trusted independent audit must bind the entire prior authority,
+        # The trusted external audit must bind the entire prior authority,
         # not merely its ref name/OID pair.
         changed = json.loads(json.dumps(authority))
         changed["release"]["title"] = "attacker title"

@@ -24,7 +24,7 @@ SCHEMA = "gpmeep-v110-qualified-child-runtime-v10"
 OUTPUT_ENV = "GPMEEP_EXPERIMENT_RUNTIME_TERMINAL"
 NONCE_ENV = "GPMEEP_EXPERIMENT_NONCE"
 POLICY_TELEMETRY_SCHEMA = "gpmeep-v110-backend-recommendation-v3"
-POLICY_VERSION = "gpmeep-v110-explicit-backend-guard-v24"
+POLICY_VERSION = "gpmeep-v110-explicit-backend-guard-v32"
 PHASES = (
     "initialization", "fdtd_timestep", "source", "boundary", "dispersive_ade",
     "dft_reduction", "host_device_transfer_and_sync", "mpi", "python_adjoint_mpb", "io",

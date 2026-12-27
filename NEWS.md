@@ -1,5 +1,24 @@
 # Meep Release Notes
 
+## gpmeep v1.2.0 (2026-12-27)
+
+Source only. See the [release notes](doc/docs/GPMEEP_V1_2_0_RELEASE_NOTES.md) for changes and known issues.
+
+* Automatic CUDA curl batching now budgets 1,100 logical blocks per saved
+  launch, with at least three operations. This includes measured 1D PML and
+  medium 2D/3D wins while rejecting the measured large-grid regressions;
+  kernels, arithmetic, and the E/H and multi-monitor DFT policies are unchanged.
+* CUDA Lorentzian/Drude D-minus-P uses ordered FP32 subtraction in a fused
+  copy/subtract launch per component (consecutive groups for more than 32 poles).
+* Unchanged CUDA boundary preparations are reused. `prepare_calls` still counts
+  all requests; `prepare_reuses` counts complete reuse. `prepared_arrays` still
+  counts successful ensure-span calls. `prepare_host_nanoseconds` now measures
+  only preparations actually carried out, including waiting and uploads. Reuse
+  performs no clock reads, so the counter excludes reuse overhead.
+* CUDA step optimization environment switches are read once on first use. Set
+  them before stepping; backend/device/MPI configuration and fault-injection
+  controls retain dynamic checks.
+
 ## Meep 1.34.0
 
 7/9/2026

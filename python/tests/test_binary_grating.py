@@ -401,6 +401,51 @@ class TestEigCoeffs(unittest.TestCase):
         )
 
     @unittest.skipUnless(mp.is_single_precision(), "FP32 one-cell MPB liveness regression")
+    def test_matched_wavevector_keeps_final_newton_correction(self):
+        """The upstream binary_grating example evaluates acos(kdom.x / f) unclamped.
+
+        Upstream Meep applies the Newton correction to the wavevector once more after the
+        frequency residual is within tolerance; the 0th-order vacuum mode then comes out
+        marginally below f. Returning the uncorrected wavevector left it marginally above f
+        and the example failed with a math domain error. The structure is the example's
+        second run; no time stepping is needed for the mode solver. The sign of a
+        rounding-level difference is specific to the toolchain; this pins the behaviour of
+        upstream Meep 3be5b944 built in the same environment.
+        """
+
+        sx, sy = 8.5, 10.0
+        glass = mp.Medium(index=1.5)
+        sim = mp.Simulation(
+            resolution=60,
+            cell_size=mp.Vector3(sx, sy),
+            boundary_layers=[mp.PML(1, direction=mp.X)],
+            geometry=[
+                mp.Block(material=glass, size=mp.Vector3(4, mp.inf, mp.inf),
+                         center=mp.Vector3(-2.25)),
+                mp.Block(material=glass, size=mp.Vector3(0.5, 5, mp.inf),
+                         center=mp.Vector3(0)),
+            ],
+            k_point=mp.Vector3(),
+            symmetries=[mp.Mirror(mp.Y)],
+            sources=[mp.Source(mp.GaussianSource(2.5, fwidth=0.5), component=mp.Ez,
+                               center=mp.Vector3(-1.75), size=mp.Vector3(0, sy))],
+        )
+        monitor = sim.add_flux(
+            0.5 * (1 / 0.6 + 1 / 0.4), 1 / 0.4 - 1 / 0.6, 21,
+            mp.FluxRegion(center=mp.Vector3(1.75), size=mp.Vector3(0, sy)),
+        )
+        sim.init_sim()
+        frequencies = mp.get_eigenmode_freqs(monitor)
+        result = sim.get_eigenmode_coefficients(
+            monitor, [1], eig_parity=mp.ODD_Z + mp.EVEN_Y
+        )
+        self.assertEqual(len(result.kdom), 21)
+        for frequency, kdom in zip(frequencies, result.kdom):
+            ratio = kdom.x / frequency
+            self.assertLessEqual(ratio, 1.0)
+            self.assertAlmostEqual(ratio, 1.0, delta=1e-10)
+            math.acos(ratio)
+
     def test_fp32_one_cell_multiband_determinism(self):
         """A degenerate two-band plane-wave solve terminates and is repeatable."""
 

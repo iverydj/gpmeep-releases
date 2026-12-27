@@ -18,7 +18,7 @@ Historical evidence with a reviewed mismatch uses a separate, non-release
 receipt. `seal_evidence_only_adversarial_audit.py prepare` copies the exact M3
 terminal, checkpoint, journal, report, audit draft and review, the original
 task-56 MISMATCH report and process record, both CPU/CUDA stdout files, the
-one-rule adjudication and its two independent reviews, the historical
+one-rule adjudication and its two external reviews, the historical
 manifest/comparator/wrapper Git blobs, and the verifier itself into one
 relative-path bundle. The bundled verifier independently parses the retained
 CPU/CUDA stdout, re-applies the single reviewed tolerance change, and
@@ -92,8 +92,19 @@ Manifest schema 2 assigns every materialized item a `compute_scope`:
 `fdtd_cuda` for runnable FDTD work, `host_only` for deterministic host
 algorithms, `mpi_fdtd_cuda` for the separate MPI gate, and `coverage_only` for
 non-runnable coverage relationships. Report schema 4 retains that scope on
-every result. Host-only cases may be checked on both named runner backends but
-are never counted as GPU coverage or performance evidence.
+every result. Host-only cases run in every collected suite with the suite's
+backend selected unless an explicit execution contract routes them to CPU.
+They are never counted as GPU coverage or performance evidence.
+
+An optional per-case `execution` object has exactly three fields: `backend`
+(`suite`, or `cpu` only for `host_only` with `gpu_contract: none`), positive
+integer `omp_num_threads`, and `omp_dynamic` (must be `false`). Missing contracts
+default to the suite's backend and one thread with dynamic adjustment off,
+regardless of compute scope. Inconsistent contracts are rejected before launch.
+`test_material_omp.py` is the only registration with an execution contract: it
+declares CPU and exactly two threads, runs once even in CUDA or paired suites,
+and expects CPU in its terminal backend check. All other cases retain one
+thread and their suite's backend checks.
 
 Runnable examples can emit one prefixed JSON object and select the
 `json_metrics` comparison mode in `manifest.json`. The runner recursively

@@ -2,7 +2,7 @@
 """Inspect public Git history and release files without extracting or changing them.
 
 Literal checks cannot establish that pictures or prose are safe to publish.
-This report inventories those bytes for independent review, never authorizes
+This report inventories those bytes for external review, never authorizes
 publication, and does not replace the final package qualification verifier.
 """
 from __future__ import annotations

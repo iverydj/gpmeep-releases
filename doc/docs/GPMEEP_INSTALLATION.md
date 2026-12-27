@@ -1,6 +1,10 @@
 # gpmeep v1 installation and runtime guide
 
-gpmeep v1 is distributed as a Linux x86-64 Conda package backed by an exact
+v1.2.0 is a source-only release. The package instructions below install the
+latest binary, v1.1.0. For v1.2.0, see the [source build guide](../../GPU_DEVELOPMENT.md)
+and [known issues](GPMEEP_V1_2_0_RELEASE_NOTES.md#known-issues).
+
+gpmeep v1.1.0 is distributed as a Linux x86-64 Conda package backed by an exact
 Micromamba runtime lock. It keeps the standard Python interface:
 
 ```python
@@ -109,35 +113,70 @@ mp.gpu.set_backend("cpu")
 mp.gpu.set_backend("cuda")
 ```
 
-In v1.1.0, `auto` is rejected. `Simulation.run` evaluates the explicit choice
-before initialization. If it disagrees with the recommendation, catch
+Since v1.1.0, `auto` is rejected. `Simulation.run` evaluates the explicit choice
+when the run starts. Starting in v1.2.0, a mismatch warns once per policy class
+per process and proceeds on the selected backend by default. Set
+`MEEP_GPU_BACKEND_MISMATCH=error` to restore the old stopping behaviour: catch
 `meep.backend_policy.BackendRecommendationMismatch`, inspect its telemetry,
 acknowledge its exact challenge with
 `mp.gpu.acknowledge_backend_mismatch(challenge, reason)`, and repeat that run
-once. See [the crossover guide](GPMEEP_GPU_CROSSOVER.md) for the complete
-fail-closed example and acknowledgement scope. The same flow works after
+once. The default `scope="simulation"` reuses only that object's unchanged
+policy inputs; a different `until` needs a new acknowledgement. Pass
+`scope="process"` to cover later runs and Simulation objects with the same
+selected/recommended backend pair, reason class, policy version and MPI topology
+digest, regardless of cell count, run length, monitor/source counts, memory
+estimate or recommendation confidence. The first exact retry must still be
+unchanged. See [the crossover guide](GPMEEP_GPU_CROSSOVER.md) for the complete
+example and telemetry. The same flow works after
 `Simulation` initialization: an ordered per-rank native state digest binds
 monotonic fields and material-structure mutation epochs plus core solver state.
 Any intervening native step, reload/reset, material/source/component change,
 DFT add/update/load/scale/removal, boundary change, synchronization, or owner
 replacement invalidates the acknowledgement before the repeated run.
 
+Unset `MEEP_GPU_BACKEND_MISMATCH` or explicit `warn` proceeds on the selected backend
+and emits `meep.backend_policy.BackendRecommendationWarning` (`UserWarning`)
+once per policy class per process. Only `error` requires the challenge/retry
+exchange; other values, including an empty string, raise `BackendRecommendationError`.
+MPI ranks must use the same value, including whether it is unset.
+Telemetry records environment acknowledgement with
+`acknowledgement_reason="MEEP_GPU_BACKEND_MISMATCH unset (default warn)"` when unset,
+or `acknowledgement_reason="MEEP_GPU_BACKEND_MISMATCH=warn"` for explicit `warn`,
+plus `acknowledgement_reused=false` and the setting in
+`policy_environment`. `MEEP_GPU_DISABLE_BACKEND_ACK_SCOPE_CACHE=1` disables both
+simulation and process reuse; unset and explicit `warn` do not use either cache.
+
 This recommendation guard applies to `Simulation.run`, `run_k_point`,
 `solve_cw`, and `solve_eigfreq`. CUDA availability, memory, device mapping, or
 MPI-topology defects raise `BackendEnvironmentError` and cannot be bypassed by
-an acknowledgement. Direct low-level `mp.fields` calls remain explicit and
+an acknowledgement or either warning mode. Direct low-level `mp.fields` calls remain explicit and
 fail closed in the C++ engine, but do not have enough `Simulation` metadata for
 the high-level suitability recommendation.
 
-Custom Python callbacks must expose canonicalizable state. gpmeep binds their
+gpmeep binds canonicalizable custom Python callback state, including
 transitive function/descriptor/global/module and iterator/generator
 dependencies, function attributes and annotations, bound-owner state,
 class/MRO slots, container subclasses, and alias/cycle topology. Simulation
 semantic state is included, and material/checkpoint/chunk-layout input files
 are SHA-256 content-bound. Direct static module attributes are supported; a
-module nested behind a container/object and opaque extension state fail closed
-rather than weakening an exact-workload acknowledgement. No raw Python/SWIG
-address or type/name-only fallback can authorize a mismatch. The internal
+module nested behind a container/object and opaque native callable state use
+the v27 fallback: hashed process-local object identities. Ordinary lambdas and
+numeric closures remain exact; `lambda t: np.random.randn()` is accepted with
+non-exact native dependencies. The same objects support an unchanged retry in
+either acknowledgement scope; replacing them changes the challenge. Hidden
+mutations inside opaque objects cannot be detected. Matching selections proceed.
+Telemetry adds `workload_fingerprint_exact` and
+`workload_fingerprint_non_exact_types` (up to eight type names, no object reprs).
+Skipped fingerprints report false and an empty list; check
+`workload_fingerprint_evaluated`. MPI still requires agreement on exact portions
+and non-exact positions/types, and warns once per process that rank consistency
+of those callables cannot be verified. Environment failures remain fatal.
+The fallback catches only the internal unsupported-representation exception;
+modified trusted dependencies, spoofed code/class metadata, malformed state,
+and broken invariants still fail preflight even alongside opaque callables.
+Opaque callables, modules nested in containers, and suspended generators may
+use identity fallback because their state is unavailable to exact traversal.
+The internal
 adjoint `sourcedata` exception combines its native SHA-256 manifest with
 canonicalized Python proxy attributes.
 
@@ -159,6 +198,22 @@ mpiexec -n 2 python simulation.py
 ```
 
 The installed examples are under `<prefix>/share/gpmeep/examples`.
+
+## Shared-memory files left by runs without `mpirun`
+
+A process that imports `meep` without an MPI launcher (`python script.py`, the usual way
+to run on one GPU) leaves one file `/dev/shm/sm_segment.<host>.<uid>.*` behind when it
+exits, whatever the way it exits. This comes from Open MPI (observed with 5.0.10), not from
+gpmeep: its shared-memory transport creates the file for a singleton process, and at
+finalisation the shared-memory framework is closed before the transport removes the file.
+Upstream Meep and a bare `mpi4py` program built on the same Open MPI behave the same way.
+Runs started through `mpirun` do not leave the file.
+
+Setting `OMPI_MCA_btl=^sm` for a run without `mpirun` prevents the file from being
+created; a single process has no use for that transport. Do not set it for multi-rank runs
+on one node, where it disables the shared-memory transport between the ranks. gpmeep does
+not set it for you. Files that are already there can be removed when no MPI job of yours
+is running.
 
 ## Removal and reinstall
 

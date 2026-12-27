@@ -1692,7 +1692,7 @@ def validate_installed_cuda_qualification_logs(
                 or not isinstance(acknowledgement_reason, str)
                 or not 8 <= len(acknowledgement_reason.encode("utf-8")) <= 512
                 or recommendation.get("recommendation_policy_version")
-                != "gpmeep-v110-explicit-backend-guard-v24"
+                != "gpmeep-v110-explicit-backend-guard-v32"
                 or not isinstance(recommendation.get("workload_fingerprint"), str)
                 or len(recommendation["workload_fingerprint"]) != 64
                 or any(

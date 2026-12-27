@@ -24,8 +24,8 @@ SCHEMA = "gpmeep-v110-explicit-backend-guard-evidence-v2"
 MINIMUM_REASON_BYTES = 8
 MAXIMUM_REASON_BYTES = 512
 TELEMETRY_SCHEMA = "gpmeep-v110-backend-recommendation-v3"
-POLICY_VERSION = "gpmeep-v110-explicit-backend-guard-v24"
-PROFILER_OR_ABLATION_ID = "v110-m1-m2-aunp-crossover-calibration"
+POLICY_VERSION = "gpmeep-v110-explicit-backend-guard-v32"
+PROFILER_OR_ABLATION_ID = "v120-dimension-dispersion-crossover-20261129-2b631771"
 _ACKNOWLEDGEMENT_BINDING_KEYS = (
     "selected_backend",
     "recommended_backend",
@@ -43,6 +43,13 @@ _TELEMETRY_KEYS = {
     "reason_class",
     "recommendation_confidence",
     "rank_local_cells",
+    "extended_directions",
+    "dispersive",
+    "minimum_rank_local_cells",
+    "policy_environment",
+    "acknowledgement_reused_by_class",
+    "workload_fingerprint_exact",
+    "workload_fingerprint_non_exact_types",
     "run_length",
     "kernel_launch_count",
     "transfer_bytes",
@@ -245,6 +252,28 @@ def _telemetry(value: Any, label: str) -> dict[str, Any]:
         or any(type(item) is not int or item <= 0 for item in rank_local_cells)
     ):
         raise BackendGuardEvidenceError(f"{label} local-cell telemetry differs")
+    if (
+        type(result["extended_directions"]) is not int
+        or result["extended_directions"] not in (0, 1, 2, 3)
+        or type(result["dispersive"]) is not bool
+        or (result["minimum_rank_local_cells"] is not None and (
+            not _exact_nonnegative_int(result["minimum_rank_local_cells"])
+            or result["minimum_rank_local_cells"] == 0
+        ))
+    ):
+        raise BackendGuardEvidenceError(f"{label} threshold-row telemetry differs")
+    if (
+        type(result["acknowledgement_reused_by_class"]) is not bool
+        or type(result["workload_fingerprint_exact"]) is not bool
+        or type(result["workload_fingerprint_non_exact_types"]) is not list
+        or len(result["workload_fingerprint_non_exact_types"]) > 8
+        or any(type(item) is not str for item in result["workload_fingerprint_non_exact_types"])
+        or type(result["policy_environment"]) is not dict
+        or "MEEP_GPU_BACKEND_MISMATCH" not in result["policy_environment"]
+        or any(type(key) is not str or value is not None and type(value) is not str
+               for key, value in result["policy_environment"].items())
+    ):
+        raise BackendGuardEvidenceError(f"{label} policy audit telemetry differs")
     _validate_run_length(result["run_length"], label)
     launches = result["kernel_launch_count"]
     if launches is not None and not _exact_nonnegative_int(launches):

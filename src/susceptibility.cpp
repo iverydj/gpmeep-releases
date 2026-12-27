@@ -278,6 +278,9 @@ void lorentzian_susceptibility::update_P(realnum *W[NUM_FIELD_COMPONENTS][2],
   const realnum omega0dtsqr = omega2pi * omega2pi * dt * dt;
   const realnum gamma1inv = 1 / (1 + g2pi * dt / 2), gamma1 = (1 - g2pi * dt / 2);
   const realnum omega0dtsqr_denom = no_omega_0_denominator ? 0 : omega0dtsqr;
+  const auto increment =
+      meep_cuda::detail::make_lorentzian_increment_coefficients<realnum>(
+          omega_0, gamma, dt, no_omega_0_denominator);
   (void)W_prev; // unused;
 
   // TODO: add back lorentzian_unstable(omega_0, gamma, dt) if we can improve the stability test
@@ -319,10 +322,11 @@ void lorentzian_susceptibility::update_P(realnum *W[NUM_FIELD_COMPONENTS][2],
             if (s[i] != 0) {
               if (increment_state) {
                 const realnum dpnew =
-                    gamma1inv * (gamma1 * aux[i] - omega0dtsqr_denom * p[i] +
-                                 omega0dtsqr *
-                                     (s[i] * w[i] + OFFDIAG(s1, w1, is1, is) +
-                                      OFFDIAG(s2, w2, is2, is)));
+                    meep_cuda::detail::lorentzian_increment(
+                        p[i], aux[i],
+                        realnum(s[i] * w[i] + realnum(OFFDIAG(s1, w1, is1, is)) +
+                                realnum(OFFDIAG(s2, w2, is2, is))),
+                        increment.kappa, increment.cp, increment.ce);
                 p[i] += dpnew;
                 aux[i] = dpnew;
               }
@@ -343,9 +347,10 @@ void lorentzian_susceptibility::update_P(realnum *W[NUM_FIELD_COMPONENTS][2],
             if (s[i] != 0) { // see above
               if (increment_state) {
                 const realnum dpnew =
-                    gamma1inv * (gamma1 * aux[i] - omega0dtsqr_denom * p[i] +
-                                 omega0dtsqr *
-                                     (s[i] * w[i] + OFFDIAG(s1, w1, is1, is)));
+                    meep_cuda::detail::lorentzian_increment(
+                        p[i], aux[i],
+                        realnum(s[i] * w[i] + realnum(OFFDIAG(s1, w1, is1, is))),
+                        increment.kappa, increment.cp, increment.ce);
                 p[i] += dpnew;
                 aux[i] = dpnew;
               }
@@ -364,8 +369,9 @@ void lorentzian_susceptibility::update_P(realnum *W[NUM_FIELD_COMPONENTS][2],
           PLOOP_OVER_VOL_OWNED(gv, c, i) {
             if (increment_state) {
               const realnum dpnew =
-                  gamma1inv * (gamma1 * aux[i] - omega0dtsqr_denom * p[i] +
-                               omega0dtsqr * (s[i] * w[i]));
+                  meep_cuda::detail::lorentzian_increment(
+                      p[i], aux[i], s[i] * w[i],
+                      increment.kappa, increment.cp, increment.ce);
               p[i] += dpnew;
               aux[i] = dpnew;
             }
@@ -399,6 +405,9 @@ bool lorentzian_susceptibility::update_P_cuda(
   const realnum omega2pi = 2 * pi * omega_0;
   const realnum g2pi = gamma * 2 * pi;
   const realnum omega0dtsqr = omega2pi * omega2pi * dt * dt;
+  const auto increment =
+      meep_cuda::detail::make_lorentzian_increment_coefficients<float>(
+          omega_0, gamma, dt, no_omega_0_denominator);
   const gpu::detail::lorentzian_material_fp32 base_material = {
       nullptr,
       nullptr,
@@ -406,7 +415,8 @@ bool lorentzian_susceptibility::update_P_cuda(
       static_cast<float>(1 / (1 + g2pi * dt / 2)),
       static_cast<float>(1 - g2pi * dt / 2),
       static_cast<float>(omega0dtsqr),
-      static_cast<float>(no_omega_0_denominator ? 0 : omega0dtsqr)};
+      static_cast<float>(no_omega_0_denominator ? 0 : omega0dtsqr),
+      increment.kappa, increment.cp, increment.ce};
 
   FOR_COMPONENTS(c) DOCMP2 {
     if (!d->P[c][cmp]) continue;
@@ -453,6 +463,11 @@ bool lorentzian_susceptibility::update_P_cuda(
   (void)P_internal_data;
   return false;
 #endif
+}
+
+const realnum *lorentzian_susceptibility::polarization_array(
+    component c, int cmp, void *data) const {
+  return data ? static_cast<lorentzian_data *>(data)->P[c][cmp] : nullptr;
 }
 
 bool lorentzian_susceptibility::subtract_P_cuda(
@@ -601,10 +616,52 @@ gyrotropic_susceptibility::gyrotropic_susceptibility(const vec &bias, realnum om
 typedef struct {
   size_t sz_data;
   size_t ntot;
+  gpu::detail::lorentzian_state_kind state_kind;
   realnum *P[NUM_FIELD_COMPONENTS][2][3];
+  // P_prev stores the latest increment in the FP32 increment representation.
   realnum *P_prev[NUM_FIELD_COMPONENTS][2][3];
   realnum data[1];
 } gyrotropy_data;
+
+static gpu::detail::lorentzian_state_kind gyrotropic_state_kind_for(
+    gyrotropy_model model, realnum omega_0, realnum gamma, realnum dt) {
+#if MEEP_SINGLE
+  if (model != GYROTROPIC_SATURATED)
+    return lorentzian_state_kind_for(model == GYROTROPIC_DRUDE,
+                                    omega_0, gamma, dt);
+#else
+  (void)model;
+  (void)omega_0;
+  (void)gamma;
+  (void)dt;
+#endif
+  return gpu::detail::lorentzian_state_kind::previous;
+}
+
+static void require_gyrotropic_state_kind(
+    const gyrotropy_data *data, gyrotropy_model model,
+    realnum omega_0, realnum gamma, realnum dt) {
+  if (!data || data->state_kind !=
+                   gyrotropic_state_kind_for(model, omega_0, gamma, dt))
+    throw std::runtime_error("Gyrotropic auxiliary-state representation mismatch");
+}
+
+gpu::detail::lorentzian_internal_state_view
+gpu::detail::gyrotropic_internal_state_for_testing(
+    void *internal_data, int component_value, int complex_part, int direction) {
+  lorentzian_internal_state_view result = {
+      nullptr, nullptr, 0, lorentzian_state_kind::previous};
+  if (!internal_data || component_value < 0 ||
+      component_value >= NUM_FIELD_COMPONENTS || complex_part < 0 ||
+      complex_part >= 2 || direction < 0 || direction >= 3)
+    return result;
+  gyrotropy_data *data = static_cast<gyrotropy_data *>(internal_data);
+  result.polarization = data->P[component_value][complex_part][direction];
+  result.auxiliary = data->P_prev[component_value][complex_part][direction];
+  result.point_count = data->ntot;
+  result.kind = data->state_kind;
+  return result;
+}
 
 void *gyrotropic_susceptibility::new_internal_data(realnum *W[NUM_FIELD_COMPONENTS][2],
                                                    const grid_volume &gv) const {
@@ -621,11 +678,11 @@ void *gyrotropic_susceptibility::new_internal_data(realnum *W[NUM_FIELD_COMPONEN
 
 void gyrotropic_susceptibility::init_internal_data(realnum *W[NUM_FIELD_COMPONENTS][2], realnum dt,
                                                    const grid_volume &gv, void *data) const {
-  (void)dt; // unused
   gyrotropy_data *d = (gyrotropy_data *)data;
   size_t sz_data = d->sz_data;
   memset(d, 0, sz_data);
   d->sz_data = sz_data;
+  d->state_kind = gyrotropic_state_kind_for(model, omega_0, gamma, dt);
   d->ntot = gv.ntot();
   realnum *p = d->data;
   FOR_COMPONENTS(c) DOCMP2 {
@@ -643,6 +700,9 @@ void gyrotropic_susceptibility::init_internal_data(realnum *W[NUM_FIELD_COMPONEN
 void *gyrotropic_susceptibility::copy_internal_data(void *data) const {
   gyrotropy_data *d = (gyrotropy_data *)data;
   if (!d) return 0;
+  if (d->state_kind != gpu::detail::lorentzian_state_kind::previous &&
+      d->state_kind != gpu::detail::lorentzian_state_kind::increment)
+    throw std::runtime_error("Invalid gyrotropic auxiliary-state representation");
   gyrotropy_data *dnew = (gyrotropy_data *)malloc(d->sz_data);
   memcpy(dnew, d, d->sz_data);
   realnum *p = dnew->data;
@@ -673,6 +733,7 @@ void gyrotropic_susceptibility::update_P(realnum *W[NUM_FIELD_COMPONENTS][2],
                                          realnum *W_prev[NUM_FIELD_COMPONENTS][2], realnum dt,
                                          const grid_volume &gv, void *P_internal_data) const {
   gyrotropy_data *d = (gyrotropy_data *)P_internal_data;
+  require_gyrotropic_state_kind(d, model, omega_0, gamma, dt);
   const realnum omega2pidt = 2 * pi * omega_0 * dt;
   const realnum g2pidt = 2 * pi * gamma * dt;
   (void)W_prev; // unused;
@@ -690,6 +751,13 @@ void gyrotropic_susceptibility::update_P(realnum *W[NUM_FIELD_COMPONENTS][2],
       const realnum gx = pt * gyro_tensor[Y][Z];
       const realnum gy = pt * gyro_tensor[Z][X];
       const realnum gz = pt * gyro_tensor[X][Y];
+#if MEEP_SINGLE
+      realnum inverse[9], inv[3][3];
+      meep_cuda::detail::gyrotropic_inverse_fp32(inverse, gd, gx, gy, gz);
+      for (int row = 0; row < 3; ++row)
+        for (int column = 0; column < 3; ++column)
+          inv[row][column] = inverse[3 * row + column];
+#else
       const realnum invdet = 1.0 / gd / (gd * gd + gx * gx + gy * gy + gz * gz);
       const realnum inv[3][3] = {{invdet * (gd * gd + gx * gx), invdet * (gx * gy + gd * gz),
                                   invdet * (gx * gz - gd * gy)},
@@ -697,6 +765,15 @@ void gyrotropic_susceptibility::update_P(realnum *W[NUM_FIELD_COMPONENTS][2],
                                   invdet * (gy * gz + gd * gx)},
                                  {invdet * (gz * gx + gd * gy), invdet * (gz * gy - gd * gx),
                                   invdet * (gd * gd + gz * gz)}};
+#endif
+
+#if MEEP_SINGLE
+      meep_cuda::detail::gyrotropic_increment_coefficients<realnum> increment = {};
+      if (d->state_kind == gpu::detail::lorentzian_state_kind::increment)
+        increment = meep_cuda::detail::make_gyrotropic_increment_coefficients<realnum>(
+            omega_0, gamma, dt, gyro_tensor[Y][Z], gyro_tensor[Z][X], gyro_tensor[X][Y],
+            model == GYROTROPIC_DRUDE);
+#endif
 
       FOR_COMPONENTS(c) DOCMP2 {
         if (d->P[c][cmp][0]) {
@@ -723,6 +800,50 @@ void gyrotropic_susceptibility::update_P(realnum *W[NUM_FIELD_COMPONENTS][2],
             meep::abort("gyrotropic media do not support anisotropic sigma\n");
 
           LOOP_OVER_VOL_OWNED(gv, c, i) {
+#if MEEP_SINGLE
+            if (d->state_kind == gpu::detail::lorentzian_state_kind::increment) {
+              const realnum drive0 = s[i] * w0[i];
+              const realnum drive1 = w1 ? s[i] * realnum(OFFDIAGW(w1, is1, is)) : 0;
+              const realnum drive2 = w2 ? s[i] * realnum(OFFDIAGW(w2, is2, is)) : 0;
+              r0 = meep_cuda::detail::gyrotropic_increment(pp0[i],
+                  meep_cuda::detail::gyrotropic_dot(
+                      increment.kappa[3 * d0 + d0], increment.kappa[3 * d0 + d1],
+                      increment.kappa[3 * d0 + d2], pp0[i], pp1[i], pp2[i]),
+                  meep_cuda::detail::gyrotropic_dot(
+                      increment.cp[3 * d0 + d0], increment.cp[3 * d0 + d1],
+                      increment.cp[3 * d0 + d2], p0[i], p1[i], p2[i]),
+                  meep_cuda::detail::gyrotropic_dot(
+                      increment.ce[3 * d0 + d0], increment.ce[3 * d0 + d1],
+                      increment.ce[3 * d0 + d2], drive0, drive1, drive2));
+              r1 = meep_cuda::detail::gyrotropic_increment(pp1[i],
+                  meep_cuda::detail::gyrotropic_dot(
+                      increment.kappa[3 * d1 + d0], increment.kappa[3 * d1 + d1],
+                      increment.kappa[3 * d1 + d2], pp0[i], pp1[i], pp2[i]),
+                  meep_cuda::detail::gyrotropic_dot(
+                      increment.cp[3 * d1 + d0], increment.cp[3 * d1 + d1],
+                      increment.cp[3 * d1 + d2], p0[i], p1[i], p2[i]),
+                  meep_cuda::detail::gyrotropic_dot(
+                      increment.ce[3 * d1 + d0], increment.ce[3 * d1 + d1],
+                      increment.ce[3 * d1 + d2], drive0, drive1, drive2));
+              r2 = meep_cuda::detail::gyrotropic_increment(pp2[i],
+                  meep_cuda::detail::gyrotropic_dot(
+                      increment.kappa[3 * d2 + d0], increment.kappa[3 * d2 + d1],
+                      increment.kappa[3 * d2 + d2], pp0[i], pp1[i], pp2[i]),
+                  meep_cuda::detail::gyrotropic_dot(
+                      increment.cp[3 * d2 + d0], increment.cp[3 * d2 + d1],
+                      increment.cp[3 * d2 + d2], p0[i], p1[i], p2[i]),
+                  meep_cuda::detail::gyrotropic_dot(
+                      increment.ce[3 * d2 + d0], increment.ce[3 * d2 + d1],
+                      increment.ce[3 * d2 + d2], drive0, drive1, drive2));
+              pp0[i] = r0;
+              pp1[i] = r1;
+              pp2[i] = r2;
+              p0[i] += pp0[i];
+              p1[i] += pp1[i];
+              p2[i] += pp2[i];
+              continue;
+            }
+#endif
             r0 = diag * p0[i] - gamma1 * pp0[i] + omega0dtsqr * s[i] * w0[i] -
                  pt * gyro_tensor[d0][d1] * pp1[i] - pt * gyro_tensor[d0][d2] * pp2[i];
             r1 = diag * p1[i] - gamma1 * pp1[i] +
@@ -858,19 +979,21 @@ bool gyrotropic_susceptibility::update_P_cuda(
 
   gyrotropy_data *d =
       static_cast<gyrotropy_data *>(P_internal_data);
+  require_gyrotropic_state_kind(d, model, omega_0, gamma, dt);
   const realnum omega2pidt = 2 * pi * omega_0 * dt;
   const realnum g2pidt = 2 * pi * gamma * dt;
   const bool saturated = model == GYROTROPIC_SATURATED;
   const realnum gd = saturated ? 0.5 : 1 + g2pidt / 2;
+  const realnum pt = pi * dt;
   const realnum gx =
-      (saturated ? -0.5 * alpha : pi * dt) * gyro_tensor[Y][Z];
+      (saturated ? -0.5 * alpha : pt) * gyro_tensor[Y][Z];
   const realnum gy =
-      (saturated ? -0.5 * alpha : pi * dt) * gyro_tensor[Z][X];
+      (saturated ? -0.5 * alpha : pt) * gyro_tensor[Z][X];
   const realnum gz =
-      (saturated ? -0.5 * alpha : pi * dt) * gyro_tensor[X][Y];
+      (saturated ? -0.5 * alpha : pt) * gyro_tensor[X][Y];
   const realnum invdet =
       1.0 / gd / (gd * gd + gx * gx + gy * gy + gz * gz);
-  const realnum inverse[3][3] = {
+  realnum inverse[3][3] = {
       {invdet * (gd * gd + gx * gx),
        invdet * (gx * gy + gd * gz),
        invdet * (gx * gz - gd * gy)},
@@ -880,6 +1003,21 @@ bool gyrotropic_susceptibility::update_P_cuda(
       {invdet * (gz * gx + gd * gy),
        invdet * (gz * gy - gd * gx),
        invdet * (gd * gd + gz * gz)}};
+#if MEEP_SINGLE
+  if (!saturated) {
+    float rounded_inverse[9];
+    meep_cuda::detail::gyrotropic_inverse_fp32(rounded_inverse, gd, gx, gy, gz);
+    for (int row = 0; row < 3; ++row)
+      for (int column = 0; column < 3; ++column)
+        inverse[row][column] = rounded_inverse[3 * row + column];
+  }
+#endif
+
+  meep_cuda::detail::gyrotropic_increment_coefficients<float> increment = {};
+  if (d->state_kind == gpu::detail::lorentzian_state_kind::increment)
+    increment = meep_cuda::detail::make_gyrotropic_increment_coefficients<float>(
+        omega_0, gamma, dt, gyro_tensor[Y][Z], gyro_tensor[Z][X], gyro_tensor[X][Y],
+        model == GYROTROPIC_DRUDE);
 
   // Validate the complete susceptibility before launching any component.
   // Required-CUDA mode must never leave a partially advanced gyrotropic
@@ -932,6 +1070,10 @@ bool gyrotropic_susceptibility::update_P_cuda(
             inverse[directions[row]][directions[column]]);
         material.gyro[entry] = static_cast<float>(
             gyro_tensor[directions[row]][directions[column]]);
+        const int j = 3 * directions[row] + directions[column];
+        material.kappa[entry] = increment.kappa[j];
+        material.cp[entry] = increment.cp[j];
+        material.ce[entry] = increment.ce[j];
       }
     if (saturated) {
       material.omega_dt = static_cast<float>(omega2pidt);
@@ -964,7 +1106,7 @@ bool gyrotropic_susceptibility::update_P_cuda(
         d->P[c][cmp][d2], d->P_prev[c][cmp][d0],
         d->P_prev[c][cmp][d1], d->P_prev[c][cmp][d2], W[c][cmp],
         W[c1][cmp], W[c2][cmp], gv.ntot(), index_space, field_stride,
-        stride1, stride2, material);
+        stride1, stride2, material, d->state_kind);
   }
   return true;
 #else

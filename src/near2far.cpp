@@ -131,7 +131,8 @@ bool near2far_collective_requires_mixed(const double *local_records,
 }
 
 bool resident_near2far_opted_out() noexcept {
-  const char *disabled = std::getenv("MEEP_GPU_DISABLE_RESIDENT_NEAR2FAR");
+  const char *disabled = gpu::detail::step_environment(
+      gpu::detail::step_environment_key::disable_resident_near2far);
   return disabled && disabled[0] == '1' && disabled[1] == '\0';
 }
 

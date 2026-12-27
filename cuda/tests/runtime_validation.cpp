@@ -588,6 +588,19 @@ int main() {
   expect_invalid("null indexed updates", "indexed subtract", [&] {
     meep_cuda::indexed_subtract_fp32(&field, nullptr, 0);
   });
+  meep_cuda::polarization_subtractions_fp32 poles = {};
+  meep_cuda::copy_subtract_fp32(&field, &operand, poles, 0);
+  expect_invalid("null fused destination", "invalid copy/subtract", [&] {
+    meep_cuda::copy_subtract_fp32(nullptr, &operand, poles, 0);
+  });
+  poles.size = 33;
+  expect_invalid("oversized fused group", "invalid copy/subtract", [&] {
+    meep_cuda::copy_subtract_fp32(&field, &operand, poles, 0);
+  });
+  poles.size = 1;
+  expect_invalid("null fused pole", "pole must be non-null", [&] {
+    meep_cuda::copy_subtract_fp32(&field, &operand, poles, 0);
+  });
   meep_cuda::copy_fp32(&field, &operand, 0);
   meep_cuda::subtract_fp32(&field, &operand, 0);
   meep_cuda::indexed_subtract_fp32(&field, &indexed_update, 0);

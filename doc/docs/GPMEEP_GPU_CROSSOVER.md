@@ -5,17 +5,24 @@ simulation. CUDA can win when each rank has enough parallel work per launch to
 repay device dispatch, synchronization, and MPI costs. A small spatial domain
 can remain launch dominated even when it executes millions of timesteps.
 
-## v1.1.0 explicit-choice contract
+## Explicit-choice contract (v1.2.0)
 
 v1.1.0 accepts only `cpu` and `cuda`. The user chooses; gpmeep never switches
 that choice, silently falls back, or selects a backend automatically. An omitted
 choice retains Meep-compatible CPU default behavior but is still evaluated by
 the recommendation guard.
 
+Starting in v1.2.0, a recommendation mismatch warns once per policy class per
+process and proceeds on the selected backend by default. To restore the
+v1.1.x challenge/retry behaviour, set `MEEP_GPU_BACKEND_MISMATCH=error` before
+running. The following example uses that explicit stopping mode:
+
 ```python
+import os
 import meep as mp
 from meep import backend_policy
 
+os.environ["MEEP_GPU_BACKEND_MISMATCH"] = "error"
 mp.gpu.set_backend("cuda")
 sim = mp.Simulation(...)
 
@@ -30,12 +37,13 @@ except backend_policy.BackendRecommendationMismatch as mismatch:
     sim.run(until=100)
 ```
 
-The first mismatch stops before initialization or field mutation. The
+With `MEEP_GPU_BACKEND_MISMATCH=error`, the first mismatch stops before
+initialization or field mutation. The
 acknowledgement is reason-bearing, MPI-collective, exact-workload-bound, and
 one-shot. With the default `scope="simulation"`, an unchanged retry succeeds
 and later runs of only that `Simulation` object may reuse its unchanged policy
-scope; a different simulation receives its own warning. A user who has
-separately accepted a batch of equivalent policy decisions may instead pass
+scope; changing `until` still requires a new acknowledgement, as does a different
+simulation. For repeated runs or a parameter sweep, a user may instead pass
 `scope="process"`:
 
 ```python
@@ -46,14 +54,17 @@ mp.gpu.acknowledge_backend_mismatch(
 )
 ```
 
-That explicit opt-in permits later `Simulation` objects in the same process to
-reuse only the same bounded policy class: backend pair, recommendation reason
-and confidence, policy version, MPI topology, and threshold-category facts.
+After the unchanged exact retry succeeds, that explicit opt-in covers later runs
+in the same process with the same selected backend, recommended backend, reason
+class, threshold row (extended directions, dispersion and threshold), policy
+version and MPI topology digest. Cell count, run length (including
+a different `until`), monitor/source counts, memory estimate, recommendation
+confidence and the `Simulation` object may all change without a new challenge.
 Both caches are limited to 32 entries, are reset after a fork, and always
 recheck environment and device-mapping failures. Neither mode is a persistent
-backend preference or automatic selection. MPI reuse still performs the exact
-collective workload fingerprint on every run, so rank-divergent geometry,
-sources, or callbacks cannot inherit either scope. A one-rank reuse path may
+backend preference or automatic selection. MPI reuse still compares canonicalizable
+workload state and non-exact positions/types on every run; disagreements cannot
+inherit either scope. A one-rank reuse path may
 skip that rank-consistency work. For an initialized simulation, a
 pending exact challenge additionally binds ordered per-rank native fields
 and material-structure manifests. Their monotonic mutation epochs and core
@@ -63,9 +74,32 @@ add/update/load/scale/removal, boundary changes, synchronization, or
 native-owner replacement. Inspect
 `mp.gpu.pending_recommendation` before acknowledgement and
 `mp.gpu.recommendation` after an accepted decision. Telemetry includes the
-selected/recommended backend, reason class and confidence, rank-local cells,
+selected/recommended backend, reason class and confidence, stored rank-local cells, extended directions, dispersion, applicable threshold,
 run-length estimate, source/monitor structure, launch and transfer estimates,
 actual MPI/GPU topology, policy/evidence identifier, and acknowledgement audit.
+Process reuse preserves the original reason and origin cohort digest and sets
+`acknowledgement_reused_by_class=true` alongside `acknowledgement_reused=true`
+and `acknowledgement_scope="process"`.
+
+Unset `MEEP_GPU_BACKEND_MISMATCH` or set it to `warn` to accept acknowledgeable
+mismatches without the challenge/retry exchange and proceed on the selected backend. A Python
+`meep.backend_policy.BackendRecommendationWarning` (a `UserWarning`) reports the
+backend pair, reason class and acceptance reason once per policy class per process.
+The warning explains that `MEEP_GPU_BACKEND_MISMATCH=error` makes the guard stop.
+Only `error` requires acknowledgement; any other value (including an empty string) raises
+`BackendRecommendationError`. All MPI ranks must use the same value, and MPI
+workload consistency checks still apply; unset and explicit `warn` must not be
+mixed across ranks. Telemetry records
+`acknowledgement=true`, `acknowledgement_scope="environment"`,
+`acknowledgement_reused=false`, and the setting in `policy_environment`.
+The `acknowledgement_reason` is `"MEEP_GPU_BACKEND_MISMATCH unset (default warn)"`
+when unset, or `"MEEP_GPU_BACKEND_MISMATCH=warn"` when explicitly set to `warn`.
+Environment-class failures still raise `BackendEnvironmentError`.
+
+`MEEP_GPU_DISABLE_BACKEND_ACK_SCOPE_CACHE=1` disables both simulation and process
+reuse. With the mismatch variable set to `error`, each mismatched run then
+requires an exact acknowledgement. Unset or explicit `warn` continues to
+accept mismatches without using either cache.
 
 The guard covers the high-level `Simulation.run`, `run_k_point`, `solve_cw`,
 and `solve_eigfreq` entry points before they mutate solver state. Environment
@@ -82,34 +116,163 @@ built-in subclass state. Stable traversal reference numbers preserve aliases,
 shared subgraphs, and cycles without embedding process-local addresses.
 Simulation semantic instance state is included, and checkpoint/material input
 files are content-hashed. Adjoint-generated SWIG `sourcedata` combines its
-native content SHA-256 manifest with Python proxy attributes. A module nested
-in a container/object, opaque extension state, or any other graph that cannot
-be bound exactly is rejected before initialization; a type/name-only token is
-never accepted as authority for a mismatch acknowledgement. Native derived
+native content SHA-256 manifest with Python proxy attributes. Policy v27 uses
+hashed process-local object identities for non-exact portions, including opaque
+native callable dependencies such as `np.random.randn`. The same objects permit
+an unchanged acknowledgement retry in either scope; replacements change the
+challenge. Hidden mutations within opaque objects cannot be detected. Matching
+backend selections also proceed. Telemetry exposes `workload_fingerprint_exact`
+and `workload_fingerprint_non_exact_types` (up to eight type names, no object
+reprs); skipped fingerprints report false and an empty list. MPI requires the
+exact portions and non-exact positions/types to agree, binds all ranks' local
+fingerprints into the retry challenge, and emits one
+`BackendRecommendationWarning` per process that rank consistency of those
+callables cannot be verified. Native derived
 runtime caches are excluded only for the exact Meep `Simulation` type and
 never remove a same-named user field. Package-owned class exclusions require
 both the imported class identity and its original member descriptor identity;
 spoofed module names and monkey-patched Meep methods receive full transitive
 user-code canonicalization.
+Detected modifications to trusted package dependencies remain fatal. Identity
+fallback cannot absorb authentication failures, spoofed function code/class
+metadata, malformed internal state, or broken guard invariants, even when the
+same workload also contains opaque callables.
+Wrapping a trusted Meep class method (for example, with a profiler) is detected
+as a package dependency modification: under MPI the guard cannot compare this
+workload across ranks, even in warn mode. Remove the wrapper for MPI runs, or
+run with one process.
 
-The current conservative policy recommends CPU for small rank-local grids,
-short known runs, and monitor-heavy small workloads. A sufficiently large and
-long workload is recommended for CUDA only when every rank has a compatible,
-uniquely mapped device with adequate memory. Missing or duplicate devices and
-inconsistent distributed state are environment failures, not hardware
-crossover. A dynamic stopping predicate lowers confidence because its future
-duration is unknown. Thresholds are release-policy inputs calibrated by the
-versioned profiler/ablation evidence and must not be copied into application
-logic.
+The size criterion uses stored cells per rank:
+`ceil(global cells / symmetry reduction / ranks)`. Symmetry reduction is the
+same factor used by the device-memory estimate. Policy v32 uses this table:
 
-| Workload shape | v1.1.0 starting choice | Expected guard advice |
+| Extended directions | No dispersive medium | Dispersive medium |
+|---|---:|---:|
+| 3 | 131,072 | 49,152 |
+| 2 (including cylindrical coordinates) | 786,432 | 131,072 |
+| 1 | 1,048,576 | 98,304 |
+| 0 | CUDA is not recommended | CUDA is not recommended |
+
+Values are minimum stored cells per rank for a CUDA recommendation. The guard
+uses the cell directions counted by its global-cell estimate: a 3D cell with
+one zero extent counts as two, and cylindrical coordinates count as two.
+A named medium is dispersive when its electric or magnetic susceptibility list
+is nonempty. The guard inspects geometry materials, the default material,
+extra materials, and both media of a `MaterialGrid`. Material functions,
+epsilon functions and epsilon input files do not establish dispersion;
+conductivity alone does not count.
+
+These thresholds belong to the calibration machine and build `2b631771`:
+one RTX 3090 Ti compared with the fastest CPU setting of an 8-core Intel Core
+i9-11900K: upstream single precision with one, two, four or eight ranks and double
+precision with one, four or eight ranks (two and four ranks were added on
+2026-12-02; near the crossings eight ranks are the fastest except for 3D with
+dispersive media, where four are; on large grids four ranks are the fastest).
+The final calibration measured box problems
+using medians of three repetitions at a 330 W GPU power cap. It is identified
+in telemetry as `v120-dimension-dispersion-crossover-20261129-2b631771`.
+
+Log-log interpolation of the box measurements gave these approximate crossing
+sizes, in stored cells:
+
+| Extended directions | No dispersive medium | Dispersive medium |
+|---|---:|---:|
+| 3 | 71,000 | 46,000 |
+| 2 | 576,000 | 115,000 |
+| 1 | 1,016,000 | 65,000 |
+
+The threshold is the next value of the form `2^k` or `3 x 2^(k-1)` above the
+crossing. The one exception is 3D without dispersion: the registered
+`edge_emitter_3D` example with near-to-far-field monitors was still slower on
+the GPU than with the fastest CPU setting at 129,000 cells, so its row's threshold is
+placed above that size, at 131,072. Workloads differ: sphere scattering with
+twelve DFT flux monitors of sixteen frequencies was already faster on the GPU
+at 64,000 cells, for both dielectric and gold spheres. All thirteen registered
+inversion scripts were below their rows' thresholds. These calibration results
+are not a hardware-independent performance guarantee.
+
+The run-length condition remains at least 256 expected timesteps when the
+length is known. A workload with at least 64 monitors is recommended for CPU
+when stored cells per rank are below four times its row's threshold. A short
+run or a workload with many monitors can still be faster on the other backend;
+measure the workload on the target machine. Unknown duration lowers confidence.
+CUDA is recommended only when every rank also has a compatible, uniquely
+mapped device with adequate memory. Missing or duplicate devices and
+inconsistent distributed state are environment failures, not crossover evidence.
+By default the guard only warns on a recommendation mismatch and proceeds;
+it never changes the selected backend.
+
+| Workload shape | v1.2.0 starting choice | Expected guard advice |
 |---|---|---|
-| Large rank-local grid with sustained FDTD work | `cuda` | CUDA when device mapping and memory pass |
-| Small 1D/2D grid or short run | `cpu` | CPU hardware/workload crossover |
-| Many tiny monitors on a small grid | `cpu`, then measure | CPU hardware/workload crossover |
-| Multi-GPU with small rank-local partitions | fewer ranks/GPUs, then select explicitly | CPU for the over-decomposed topology |
-| Invalid, duplicate, or memory-inadequate GPU mapping | fix configuration before retrying | terminal `BackendEnvironmentError`; acknowledgement is forbidden |
-| Adjoint/optimization | select from end-to-end measurement | confidence reflects only characterized FDTD inputs; host work still matters |
+| Large stored grid per rank with sustained FDTD work | `cuda` when the row's threshold is met | CUDA when run length, monitor count, device mapping and memory also pass |
+| Grid below its row's threshold or short run | `cpu` | CPU below the threshold or below 256 known expected timesteps |
+| Many monitors on a small grid | `cpu`, then measure | CPU with at least 64 monitors below four times the row's threshold; monitor workloads can differ from the boxes |
+| Multi-GPU with small rank-local partitions | fewer ranks/GPUs, then select explicitly | CPU when stored cells per rank fall below the row's threshold |
+| Invalid, duplicate, or memory-inadequate GPU mapping | fix configuration before retrying | terminal `BackendEnvironmentError` for selected CUDA; acknowledgement is forbidden |
+| Adjoint optimisation | select from end-to-end measurement | the guard uses the FDTD threshold row and run conditions; all thirteen registered inversion scripts were below their rows' thresholds |
+
+### Canonicalization failure classification
+
+The v27 fallback catches only `_CannotCanonicalizeExactly`, an internal subclass
+of `BackendRecommendationError`. Direct exact traversal still raises that
+exception; only a workload traversal with `allow_inexact=True` and an active
+identity-reference context may replace the unsupported subtree. All other
+exceptions remain fatal. Classification is structural, never based on message
+text. The following audit groups all explicit raise sites on the workload and
+native-state fingerprint paths by helper and failure condition.
+
+| Raise site / condition | Classification and reason |
+|---|---|
+| `_numpy_array_token`: non-ndarray buffer exporter | Inexact: exporter state has no supported representation. |
+| `_numpy_rng_token`: non-PCG64 generator; unsupported Generator/BitGenerator/SeedSequence type | Inexact: unsupported RNG implementation. |
+| `_trusted_stdlib_mutable_dependency_state`: ambient module/path state | Inexact: ambient interpreter state cannot be represented as callback semantics. |
+| `_reject_implicit_namespace_operations`: implicit import/class-building/format operations; identity-sensitive special-method access | Inexact: bytecode uses unsupported dynamic or identity-dependent semantics. |
+| `_referenced_namespace_dependencies`: direct builtins namespace; dynamic, identity-sensitive, or nondeterministic builtin | Inexact: dependency semantics cannot be statically bound. |
+| `_module_attribute_dependencies`: dynamically used module without a static attribute path | Inexact: module contents cannot be projected. |
+| `_builtin_callable_token`, `_static_binding_attribute_names`, `_static_nested_attribute_names`: identity-sensitive methods | Inexact: process-local identity affects behavior. |
+| `_instance_state`: hidden extension-base state | Inexact: native state is unavailable. |
+| `_shallow_function_token`: staticmethod/classmethod/property subclasses | Inexact: unsupported descriptor implementation. |
+| `_callable_token`: partial subclass; recognized NumPy native callable; callable without inspectable state; hidden extension implementation | Inexact: callable implementation/state has no exact representation. The native introspection-code case is distinct from spoofed Python code. |
+| `_canonical_exact`: identity-sensitive callable; mutable buffer; Path subclass; nested module; locale-dependent regex | Inexact: unsupported object or ambient-state semantics. |
+| `_canonical_exact`: NumPy scalar/ndarray subclasses; dict, sequence, set, deque, primitive subclasses; non-dict mapping; unavailable sequence-subclass state | Inexact: unsupported container/value representation. |
+| `_canonical_exact`: suspended/running generator; unsupported iterator type; object without inspectable state | Inexact: execution stack or object state is unavailable. |
+| `_CanonicalTraversal`: malformed inexact or trusted-dependency memoization mode | Fatal: invalid internal traversal configuration. |
+| `_trusted_annotation_integrity_snapshot`, `_trusted_function_annotation_token`: inspection, shape, slot, verification, or import-time annotation mismatch | Fatal: trusted annotation authentication failed. |
+| `_expected_class_slotnames`: unauthenticated slots or non-text slot name; `_trusted_dependency_graph_snapshot`: graph budget exceeded | Fatal: authentication or traversal bounds violated. |
+| `_trusted_stdlib_mutable_dependency_state`: changed builtins mapping/module, binding, or mutable dependency | Fatal: trusted dependency changed. |
+| `_finalize_trusted_meep_dependency_integrity`: malformed traversal or package change during canonicalization | Fatal: failed final integrity check. |
+| `_referenced_namespace_dependencies`: non-exact global/builtins dictionaries; `_module_attribute_dependencies`: static attribute resolution failed | Fatal: malformed namespace or broken declared dependency. |
+| `_slot_names`: all slot/MRO/namespace/name inspection and shape failures | Fatal: class metadata cannot satisfy the slot contract. |
+| `_instance_state`: dictionary/slot inspection and shape failures | Fatal: malformed or unreadable declared object state. Its contextual rethrow preserves integrity errors; unsupported-representation errors propagate with their dedicated type. |
+| `_definition_annotation_token`, `_annotation_token`: annotation dictionary or key shape; `_shallow_function_token`: malformed descriptor-wrapper dictionary | Fatal: malformed function/descriptor metadata. |
+| `_trusted_meep_snapshot_function_token`, `_trusted_meep_snapshot_member_token`: missing snapshot, malformed wrapper, or missing exact Python implementation | Fatal: trusted snapshot invariant violated. |
+| `_namedtuple_generated_member_token`: wrapper/function shape, generated-function identity/metadata, or closure authentication | Fatal: forged or malformed generated class member. |
+| `_abc_registry_token`: implementation authentication, inspection, malformed/stale/duplicate registry entries, or concurrent change | Fatal: ABC registry integrity failed. |
+| `_class_token`: class metadata inspection/shape; modified stdlib/Meep class or dependency; change during traversal; required trusted stdlib projection; malformed abstract methods, ABC runtime state, or descriptor owner | Fatal: class authentication or a protected projection contract failed. |
+| `_validate_guarded_simulation_projection`, `_binding_token`: all guarded-root dictionary, lookup, runtime-state, descriptor, recursion, projection, and escape failures | Fatal: guarded native-root state must remain on authenticated, sealed paths. |
+| `_callable_token`: modified trusted Meep dependency; stdlib/Meep change during traversal; spoofed function code; malformed defaults/keyword defaults | Fatal: trusted implementation or function metadata invariant failed. |
+| `_canonical_exact`: escaped guarded root; recycled object identity; callable dependency budget exceeded | Fatal: traversal/projection invariant or bound violated. |
+| `_numpy_dtype_token`: malformed or recursive dtype; `_numpy_array_token`: unreadable view offset | Fatal: malformed known NumPy representation. |
+| `_numpy_pcg64_state`, `_numpy_seed_sequence_state`, `_numpy_seed_sequence_pool`, `_numpy_pcg64_seed_sequence`: all accessor, shape, stability, or repeat-read failures | Fatal: known RNG state violates its supported contract. |
+| `_numpy_rng_token`: changed imported RNG surface or failed exact Generator accessor | Fatal: trusted RNG implementation/state failure. |
+| `_canonical_exact`: changed NumPy ufunc context, unreadable error context, primitive exports, unregistered/modified dispatcher or ufunc, changed scalar serializer, or exact scalar/dtype mismatch | Fatal: NumPy authentication or known-state invariant failed. |
+| `_canonical_exact`: malformed/unreadable Meep dft_ldos proxy/frequencies or sourcedata manifest/proxy | Fatal: authenticated native proxy contract failed. |
+| `_file_input_manifest`, `_sealed_file_input_manifest`, `_chunk_layout_input_manifest`: all path/type/hash/stability/seal/owner failures | Fatal: content-bound file input contract failed. |
+| `_validated_native_chunk_layout_manifest`, `_validated_chunk_layout_manifest`: all initialization/proxy/accessor/manifest failures | Fatal: native chunk-layout integrity failed. |
+| `_native_proxy_python_state`, `_native_state_manifest`, `_native_fields_state`, `_native_structure_state`: all proxy/accessor/collector/manifest/source-inventory failures | Fatal: native-state integrity failed, including an unavailable trusted collector. |
+| `_simulation_workload_state`: invalid instance dictionary | Fatal: malformed root workload state. |
+
+Registration/sealing entry-point checks and collective/preflight validation also
+retain their base errors; they do not become identity fallback sites. Unexpected
+Python exceptions likewise remain preflight failures.
+
+The three v27 behavior changes remain on the inexact side: an opaque callable
+has no inspectable implementation/state, a module nested in a container has no
+static attribute projection, and a suspended generator has an unavailable
+execution stack. Their strict calls raise `_CannotCanonicalizeExactly`; guard
+tests verify identity-bound acknowledgement retries. Ordinary numeric lambdas
+and the upstream `stochastic_emitter.py` `GaussianNoiseSource` remain exact;
+`lambda t: np.random.randn()` degrades only its unsupported native dependencies.
 
 ## Released v1.0.x historical automatic mode
 

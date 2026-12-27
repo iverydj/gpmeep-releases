@@ -842,7 +842,9 @@ void *fields::get_eigenmode(double frequency, direction d, const volume where, c
 
       frequency_converged =
           !match_frequency || fabs(solved_frequency - frequency) / frequency <= match_tol;
-      if (match_frequency && !frequency_converged) {
+      // Preserve upstream's final Newton correction even within tolerance.  The convergence
+      // flag still prevents another eigensolve at the corrected wavevector.
+      if (match_frequency) {
         // update k via Newton step
         double dkmatch = (solved_frequency - frequency) / vgrp;
         double candidate_kmatch = kmatch - dkmatch;

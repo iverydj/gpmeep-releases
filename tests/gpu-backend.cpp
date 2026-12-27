@@ -33,6 +33,34 @@ void require_cuda_active_hot_view(bool expected, const char *message) {
     require(meep::gpu::detail::cuda_active() == expected, message);
 }
 
+void check_lorentzian_polarization_arrays() {
+  using namespace meep;
+  const grid_volume gv = vol1d(2.0, 8.0);
+  std::vector<realnum> field(gv.ntot(), 1);
+  realnum *w[NUM_FIELD_COMPONENTS][2] = {};
+  w[Ex][0] = field.data();
+  for (bool drude : {false, true}) {
+    lorentzian_susceptibility pole(0.25, 0.125, drude);
+    FOR_COMPONENTS(c) FOR_DIRECTIONS(d) pole.trivial_sigma[c][d] = true;
+    require(!pole.polarization_array(Ex, 0, nullptr),
+            "uninitialized pole exposed an array");
+    void *data = pole.new_internal_data(w, gv);
+    pole.init_internal_data(w, 0.0625, gv, data);
+    require(!pole.polarization_array(Ex, 0, data),
+            "globally trivial pole exposed an array");
+    pole.delete_internal_data(data);
+    pole.trivial_sigma[Ex][X] = false;
+    data = pole.new_internal_data(w, gv);
+    pole.init_internal_data(w, 0.0625, gv, data);
+    require(pole.polarization_array(Ex, 0, data) ==
+                pole.cinternal_notowned_ptr(0, Ex, 0, 0, data) &&
+                pole.polarization_array(Ex, 0, data) != nullptr &&
+                !pole.polarization_array(Ex, 1, data),
+            "component array selection inferred absence from local sigma");
+    pole.delete_internal_data(data);
+  }
+}
+
 void check_structured_grid_indices() {
   const meep::grid_volume gv = meep::vol3d(2.0, 3.0, 4.0, 2.0);
   const meep::component component = meep::Ex;
@@ -334,6 +362,26 @@ int main(int argc, char **argv) {
   // would terminate Automake's ordinary two-rank test runner before the
   // rejection assertions can observe them.
   check_structured_grid_indices();
+  check_lorentzian_polarization_arrays();
+  {
+    using namespace meep::gpu::detail;
+    const char *name = "MEEP_GPU_DISABLE_BOUNDARY_SPAN_CACHE";
+    const char *original = std::getenv(name);
+    const bool present = original != nullptr;
+    const std::string saved = original ? original : "";
+    unsetenv(name);
+    refresh_step_environment_for_testing();
+    setenv(name, "1", 1);
+    require(step_environment(step_environment_key::disable_boundary_span_cache) == nullptr,
+            "step environment was reread on the hot path");
+    refresh_step_environment_for_testing();
+    require(std::string(step_environment(step_environment_key::disable_boundary_span_cache)) == "1",
+            "test environment refresh did not observe override");
+    if (present) setenv(name, saved.c_str(), 1);
+    else unsetenv(name);
+    refresh_step_environment_for_testing();
+  }
+
   check_sourcedata_manifest();
   check_rank_device_mapping();
   check_linear_tile_validation();

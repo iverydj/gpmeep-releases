@@ -272,6 +272,9 @@ public:
                      realnum *W_prev[NUM_FIELD_COMPONENTS][2], realnum dt,
                      const grid_volume &gv, void *P_internal_data) const;
 
+  // Component state for the ordered CUDA D-minus-P operation.
+  const realnum *polarization_array(component c, int cmp, void *data) const;
+
   bool subtract_P_cuda(
       gpu::detail::resident_cache *cache, field_type ft,
       realnum *f_minus_p[NUM_FIELD_COMPONENTS][2],

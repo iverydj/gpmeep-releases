@@ -785,7 +785,8 @@ __global__ void update_lorentzian_fp32_kernel(
       material.gamma_inverse,
       material.gamma_previous,
       material.omega_dt_squared,
-      material.omega_dt_squared_denominator};
+      material.omega_dt_squared_denominator,
+      material.kappa, material.cp, material.ce};
   const bool elide_bit_identical_positive_zero =
       (material.options &
        lorentzian_elide_bit_identical_positive_zero_fp32) != 0;
@@ -831,7 +832,8 @@ __global__ void update_lorentzian_structured_fp32_kernel(
       material.gamma_inverse,
       material.gamma_previous,
       material.omega_dt_squared,
-      material.omega_dt_squared_denominator};
+      material.omega_dt_squared_denominator,
+      material.kappa, material.cp, material.ce};
   const bool elide_bit_identical_positive_zero =
       (material.options &
        lorentzian_elide_bit_identical_positive_zero_fp32) != 0;
@@ -877,7 +879,8 @@ __global__ void update_lorentzian_increment_fp32_kernel(
       material.gamma_inverse,
       material.gamma_previous,
       material.omega_dt_squared,
-      material.omega_dt_squared_denominator};
+      material.omega_dt_squared_denominator,
+      material.kappa, material.cp, material.ce};
   const bool elide_bit_identical_positive_zero =
       (material.options &
        lorentzian_elide_bit_identical_positive_zero_fp32) != 0;
@@ -923,7 +926,8 @@ __global__ void update_lorentzian_increment_structured_fp32_kernel(
       material.gamma_inverse,
       material.gamma_previous,
       material.omega_dt_squared,
-      material.omega_dt_squared_denominator};
+      material.omega_dt_squared_denominator,
+      material.kappa, material.cp, material.ce};
   const bool elide_bit_identical_positive_zero =
       (material.options &
        lorentzian_elide_bit_identical_positive_zero_fp32) != 0;
@@ -995,7 +999,8 @@ __global__ void count_lorentzian_sparse_active_blocks_fp32_kernel(
         material.gamma_inverse,
         material.gamma_previous,
         material.omega_dt_squared,
-        material.omega_dt_squared_denominator};
+        material.omega_dt_squared_denominator,
+        material.kappa, material.cp, material.ce};
     coefficient_safe =
         detail::lorentzian_sparse_coefficients_safe_fp32(
             coefficients, increment_state)
@@ -1051,7 +1056,8 @@ __global__ void fill_lorentzian_sparse_active_indices_fp32_kernel(
         material.gamma_inverse,
         material.gamma_previous,
         material.omega_dt_squared,
-        material.omega_dt_squared_denominator};
+        material.omega_dt_squared_denominator,
+        material.kappa, material.cp, material.ce};
     coefficient_safe =
         detail::lorentzian_sparse_coefficients_safe_fp32(
             coefficients, increment_state)
@@ -1170,7 +1176,8 @@ __global__ void update_lorentzian_sparse_guarded_fp32_kernel(
       material.gamma_inverse,
       material.gamma_previous,
       material.omega_dt_squared,
-      material.omega_dt_squared_denominator};
+      material.omega_dt_squared_denominator,
+      material.kappa, material.cp, material.ce};
   const bool dense_fallback =
       *plan_validation_flag != 0 || *sticky_nonfinite != 0;
   if (blockIdx.x == 0 && threadIdx.x == 0) {
@@ -1234,11 +1241,15 @@ __global__ void update_gyrotropic_structured_fp32_kernel(
       material.omega_dt,
       material.gamma_dt,
       material.alpha_half,
-      material.drive_dt};
+      material.drive_dt,
+      material.increment_state};
 #pragma unroll
   for (int entry = 0; entry < 9; ++entry) {
     coefficients.inverse[entry] = material.inverse[entry];
     coefficients.gyro[entry] = material.gyro[entry];
+    coefficients.increment.kappa[entry] = material.kappa[entry];
+    coefficients.increment.cp[entry] = material.cp[entry];
+    coefficients.increment.ce[entry] = material.ce[entry];
   }
 
   const std::size_t grid_stride =
@@ -1419,6 +1430,19 @@ __global__ void update_multilevel_polarization_fp32_kernel(
                channel.sigma[i] * channel.field[i] * inversion);
       previous[i] = current_value;
     }
+  }
+}
+
+__global__ void copy_subtract_fp32_kernel(
+    float *destination, const float *source,
+    polarization_subtractions_fp32 poles, std::size_t count) {
+  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < count; i += stride) {
+    float value = source[i];
+    for (std::size_t pole = 0; pole < poles.size; ++pole)
+      value = __fsub_rn(value, poles.poles[pole][i]);
+    destination[i] = value;
   }
 }
 
@@ -5791,6 +5815,21 @@ void update_multilevel_structured_fp32(
       polarization_channels, polarization_channel_count, transitions);
   check(cudaGetLastError(),
         "update_multilevel_polarization_fp32 kernel launch");
+}
+
+void copy_subtract_fp32(float *destination, const float *source,
+                        polarization_subtractions_fp32 poles, std::size_t count,
+                        int threads_per_block) {
+  if (!destination || !source || poles.size > 32)
+    throw std::invalid_argument("invalid copy/subtract arrays or pole count");
+  for (std::size_t pole = 0; pole < poles.size; ++pole)
+    if (!poles.poles[pole])
+      throw std::invalid_argument("copy/subtract pole must be non-null");
+  if (count == 0) return;
+  const unsigned int blocks = launch_block_count(count, threads_per_block);
+  copy_subtract_fp32_kernel<<<blocks, threads_per_block>>>(
+      destination, source, poles, count);
+  check(cudaGetLastError(), "copy_subtract_fp32 kernel launch");
 }
 
 void copy_fp32(float *destination, const float *source, std::size_t count,

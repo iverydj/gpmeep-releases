@@ -2057,6 +2057,7 @@ struct gpu_python_boundary_execution_statistics {
     unsigned long long span_cache_hits;
     unsigned long long span_cache_misses;
     unsigned long long span_cache_bypasses;
+    unsigned long long prepare_reuses;
 };
 
 /*
@@ -2676,6 +2677,10 @@ _gpu_resident_point_read_statistics() {
     return result;
 }
 
+void _gpu_refresh_step_environment_for_testing() {
+    meep::gpu::detail::refresh_step_environment_for_testing();
+}
+
 gpu_python_boundary_execution_statistics
 _gpu_boundary_execution_statistics() {
     const meep::gpu::boundary_execution_statistics statistics =
@@ -2700,7 +2705,8 @@ _gpu_boundary_execution_statistics() {
         statistics.plan_staged,
         statistics.span_cache_hits,
         statistics.span_cache_misses,
-        statistics.span_cache_bypasses};
+        statistics.span_cache_bypasses,
+        statistics.prepare_reuses};
     return result;
 }
 
@@ -3193,6 +3199,7 @@ PyObject *_get_array_slice_dimensions(meep::fields *f, const meep::volume &where
                         "span_cache_hits",
                         "span_cache_misses",
                         "span_cache_bypasses",
+                        "prepare_reuses",
                     )
                 },
                 "boundaries": values(

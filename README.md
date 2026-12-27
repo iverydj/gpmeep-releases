@@ -1,5 +1,10 @@
 # gpmeep
 
+**[v1.2.0](doc/docs/GPMEEP_V1_2_0_RELEASE_NOTES.md) · 2026-12-27**
+
+Source-only release. No new binary package is published. The latest binary
+remains v1.1.0. Build v1.2.0 from source using the [CUDA MPI build guide](GPU_DEVELOPMENT.md).
+
 **gpmeep is an open-source, GPU-accelerated finite-difference time-domain
 (FDTD) package built on Meep.** It uses NVIDIA CUDA, persistent device-resident
 field data, and MPI multi-GPU execution to accelerate Meep FDTD simulations
@@ -16,6 +21,9 @@ import meep as mp
 
 **gpmeep was conceived, created, and is led by
 [Dong-Joon Yi](https://iverydj.github.io/) ([GitHub](https://github.com/iverydj)).**
+
+Codex and Claude assisted with writing the code.
+
 The gpmeep-specific contribution is the architecture and implementation that
 extends upstream Meep with a persistent FP32 CUDA execution layer, explicit
 CPU/CUDA control, MPI-based multi-GPU execution, device-resident DFT and
@@ -43,26 +51,17 @@ source/API compatibility within the validated v1 feature contract, not a claim
 that every upstream build option or execution path is present. Do not change a
 script to `import gpmeep`: there is no `gpmeep` Python module.
 
-The v1.1.0 release-candidate line retains v1.0.3 compatibility fixes and adds
-the explicit CPU/CUDA backend contract, evidence-bound performance
-classification, expanded CUDA paths, and the default-off structured-curl CUDA
-Graph optimization. It is not a published release until the exact package
-passes the M4, portability, and final receipt gates below.
-
-v1.0.3 retains the accepted v1.0.2 CUDA and numerical implementation while
-repairing production-reported Linux/Conda portability, build-path, error
-propagation, and custom CUDA-architecture provenance defects. A worktree or
-version string alone is not a release: use the annotated tag, package checksum,
-installed GLIBC attestation, build-produced SASS/PTX inventory, and provenance
-checks to identify an accepted artifact.
+In v1.2.0 a backend recommendation mismatch warns and proceeds by default.
+Use `MEEP_GPU_BACKEND_MISMATCH=error` for the v1.1.x acknowledgement
+workflow. The selected backend stays fixed.
 
 The user-visible differences are:
 
-| Area | Upstream Meep script | gpmeep |
+| Area | Upstream Meep at the fork point | gpmeep |
 |---|---|---|
 | Conda distribution | usually installed as `pymeep` | installed as `gpmeep` in a separate prefix |
 | Python import | `import meep as mp` | exactly the same |
-| Backend | CPU | released v1.0.x: CPU default with opt-in `auto` or NVIDIA CUDA; v1.1.0 target: explicit CPU/CUDA choice with a guarded mismatch acknowledgement |
+| Backend | CPU | v1.2.0 lets you select CPU or CUDA and warns on a mismatch |
 | Extra runtime API | no CUDA controller | `mp.gpu` discovery, selection, diagnostics, and counters |
 | Precision | depends on the upstream build; commonly FP64 | the v1 CPU and CUDA lanes are both FP32 |
 | Adjoint / MPB execution | build dependent | upstream imports and spelling; FDTD portions may use the selected backend, while packaged JAX and MPB remain CPU-side and MPB is non-MPI |
@@ -118,31 +117,36 @@ This is the v1.0.x-only automatic policy. It remains documented so existing
 released packages are not misrepresented, but `auto` is not part of the v1.1.0
 target contract.
 
-### v1.1.0 development: explicit CPU/CUDA choice
+### Explicit CPU/CUDA choice in v1.2.0
 
-The development target permits only user-selected `cpu` or `cuda`; it never
+gpmeep v1.2.0 permits only user-selected `cpu` or `cuda`; it never
 chooses, switches, or silently falls back between them. Omitting a selection is
 interpreted as the legacy CPU choice, but still passes through the recommendation
-guard. If the chosen backend disagrees with the recommendation, the first attempt
-fails before simulation state changes. The user may then repeat that exact run
+guard. Starting in v1.2.0, if the chosen backend disagrees with the recommendation,
+the default is to warn once per policy class per process and proceed on the
+selected backend. Set `MEEP_GPU_BACKEND_MISMATCH=error` to restore the old
+behaviour: the first attempt fails before simulation state changes, and the
+user may then repeat that exact run
 with an explicit, reason-bearing acknowledgement bound to its workload and
 MPI-topology fingerprints. After that exact retry is accepted, later runs of
 that same `Simulation` object reuse the acknowledgement only while the selected/recommended
 direction, reason and confidence, policy version, MPI topology, and policy
-threshold facts remain identical. This avoids making repeated short runs slower
+inputs (including cell count, run length, source/monitor counts and memory estimate)
+remain identical. This avoids making repeated short runs slower
 just to repeat the same warning. By default, a different simulation receives
-its own first warning. An explicitly reviewed homogeneous batch can instead
+its own first warning. An explicitly reviewed batch can instead
 opt into the separately bounded process scope described below; gpmeep still
-does not choose or change its backend. The `dev/v1.1.0` branch implements this API;
-it becomes a released contract only after the v1.1.0 release gates pass.
+does not choose or change its backend.
 
-`auto` and `automatic` are deliberately rejected in v1.1.0. Select the backend
-yourself, then handle a recommendation mismatch explicitly:
+`auto` and `automatic` are deliberately rejected since v1.1.0. Select the backend
+yourself. To opt into stopping and handle a recommendation mismatch explicitly:
 
 ```python
+import os
 import meep as mp
 from meep import backend_policy
 
+os.environ["MEEP_GPU_BACKEND_MISMATCH"] = "error"
 mp.gpu.set_backend("cuda")  # or "cpu"; gpmeep never changes this choice
 sim = mp.Simulation(...)
 
@@ -157,8 +161,8 @@ except backend_policy.BackendRecommendationMismatch as mismatch:
     sim.run(until_after_sources=20)
 ```
 
-The default acknowledgement scope is `"simulation"`. For a batch that
-deliberately creates many equivalent `Simulation` objects, the user may accept
+The default acknowledgement scope is `"simulation"`; changing `until` still
+requires a new acknowledgement. For repeated runs or a parameter sweep, accept
 one exact challenge with `scope="process"`:
 
 ```python
@@ -171,16 +175,32 @@ mp.gpu.acknowledge_backend_mismatch(
 
 This is an explicit reduction in warning frequency, not automatic backend
 selection and not permission to ignore a broken CUDA environment. Reuse is
-limited to the same process and the same selected/recommended direction,
-reason/confidence class, policy thresholds and version, and MPI/GPU topology.
-Changing any of those facts warns again; a forked child inherits no acceptance.
+limited to the same process and the same selected backend, recommended backend,
+reason class, threshold row, policy version, and MPI topology digest. After the unchanged
+exact retry succeeds, it covers later runs regardless of cell count, run length
+(including a different `until`), monitor/source counts, memory estimate,
+recommendation confidence, or `Simulation` object. Changing the backend pair,
+reason class, threshold row, policy version or topology requires a new acknowledgement;
+a forked child inherits no acceptance.
 Omit `scope` when each newly constructed simulation should require its own
-warning. Every MPI run, including either kind of reuse, still computes the
-exact collective workload fingerprint so rank-divergent geometry, sources, or
-callbacks fail before solver mutation. Only a one-rank reuse path may skip that
+warning. Every MPI run, including either kind of reuse, still compares the
+canonicalizable workload state and the positions/types of non-exact state
+before solver mutation (see the v27 fallback below). Only a one-rank reuse path may skip that
 deep rank-consistency check.
 
-The first mismatched call performs no `init_sim`, DFT creation, or timestep.
+Unset `MEEP_GPU_BACKEND_MISMATCH` or set it to `warn` to proceed on the selected
+backend without the challenge/retry exchange. It emits a Python
+`meep.backend_policy.BackendRecommendationWarning` (`UserWarning`) once per
+policy class per process. Only `error` requires acknowledgement; any
+other value raises `BackendRecommendationError`. All MPI ranks must use the
+same value, including whether it is unset, and MPI workload consistency checks still apply. CUDA environment
+defects still raise `BackendEnvironmentError`. Telemetry records
+`acknowledgement=true`, `acknowledgement_scope="environment"`,
+`acknowledgement_reused=false`, and the setting in `policy_environment`.
+The `acknowledgement_reason` is `"MEEP_GPU_BACKEND_MISMATCH unset (default warn)"`
+when unset, or `"MEEP_GPU_BACKEND_MISMATCH=warn"` for explicit `warn`.
+
+Under explicit `error`, the first mismatched call performs no `init_sim`, DFT creation, or timestep.
 The acknowledgement permits only the immediately repeated exact workload and
 is consumed before that run mutates state. Changed source/geometry/DFT, file
 input, initialization or output hook, stopping condition or step callback,
@@ -209,7 +229,7 @@ that performance choice themselves.
 Normal Meep Python code should mutate solver state through the documented
 methods (`Simulation`, `add_flux`/other monitor constructors, `scale_dfts`,
 `load_*`, monitor `remove`, material/source setters, and field methods), just as
-it does upstream. In v1.1.0, engine-owned raw SWIG descriptor members remain
+it does upstream. Since v1.1.0, engine-owned raw SWIG descriptor members remain
 readable for inspection but are no longer assignable from Python. This includes
 the linked monitor/DFT descriptors and the exposed storage/configuration members
 of native `fields` and `structure` owners: direct assignment could bypass the
@@ -230,7 +250,7 @@ fails the manifest instead of issuing a retry challenge.
 The internal `fields.process_incoming_chunk_data` MPI halo-transport routine is
 also no longer exported to Python. These restrictions do not change supported
 high-level Meep usage; custom code that assigned raw native members must migrate
-to the corresponding public method before using gpmeep v1.1.0.
+to the corresponding public method before using gpmeep v1.2.0.
 
 For Python stopping conditions and step callbacks, the workload fingerprint
 binds bytecode, defaults, closures, transitively referenced functions and
@@ -242,25 +262,45 @@ deterministic object-reference numbers for aliases, shared subgraphs, and
 cycles. Simulation configuration is taken from its semantic instance state;
 native derived caches alone are excluded. Epsilon, structure, fields, and
 chunk-layout input files are content-hashed when present. Raw Python addresses
-and SWIG pointers are never used. Adjoint-generated `sourcedata` combines a
+and SWIG pointers are never exposed. Adjoint-generated `sourcedata` combines a
 native SHA-256 manifest of its component, chunk, index, and amplitude contents
 with canonicalized Python proxy attributes. A module reached through a
-container/object has no statically provable attribute path and therefore fails
-closed; direct statically accessed module attributes remain supported. Opaque
-extension state or any other object graph that cannot be represented without a
-type/name-only fallback is rejected before initialization instead of issuing a
-reusable challenge. Runtime-only exclusions are restricted to exact Meep-owned
+container/object has no statically provable attribute path; direct statically
+accessed module attributes remain supported. Runtime-only exclusions are restricted to exact Meep-owned
 objects; a user object's similarly named field, including a `_gpmeep_` prefix,
 remains part of the fingerprint. Meep-owned Python classes are trusted by the
 package class and original-member identities captured at import, not by a
 spoofable `__module__` string; an added or replaced method is therefore
 canonicalized transitively like user code.
 
+Policy v27 permits non-canonical workload state, including native callable
+dependencies in `lambda t: np.random.randn()`. Ordinary Python lambdas and
+numeric closures remain exact; Cython introspection code alone cannot prove
+native semantics. Non-exact portions use hashed process-local object identities:
+the same objects support an unchanged retry, while replacements change the
+challenge. Hidden mutations inside those objects cannot be detected. Both
+acknowledgement scopes and matching backend selections remain available.
+Telemetry reports `workload_fingerprint_exact` and
+`workload_fingerprint_non_exact_types` (up to eight type names, never object
+reprs). A skipped fingerprint reports exactness as false with an empty list;
+consult `workload_fingerprint_evaluated` as well. MPI requires agreement on the
+exact portions and on non-exact positions/types, and emits one
+`BackendRecommendationWarning` per process because rank consistency of those
+callables cannot be verified. The challenge still binds every rank's local
+fingerprint for the immediate retry. Environment failures remain unacknowledgeable.
+Identity fallback applies only to unsupported exact representations. Modified
+trusted package dependencies, spoofed function code or class metadata, malformed
+internal state, and broken guard invariants remain fatal, including in workloads
+that also contain opaque state. A native callable's introspection code is not
+treated as spoofed Python code. See the
+[raise-site classification](doc/docs/GPMEEP_GPU_CROSSOVER.md#canonicalization-failure-classification).
+
 For a direct Python `CustomSource`, the initialized native source manifest
 records that external state is present and retrieves the retained callable
 through a private trusted extension helper. The same transitive canonicalizer
 therefore binds its bytecode, closures, globals, descriptors, aliases, and
-mutable values. Changing callback state after a mismatch changes the challenge;
+mutable values where exact representation is possible. Changing exact callback
+state or replacing a non-exact object after a mismatch changes the challenge;
 an acknowledgement for the earlier callback state cannot authorize the run.
 
 The recommendation uses rank-local grid size, estimated timesteps, source and
@@ -365,7 +405,7 @@ halo data: validated CUDA-aware MPI or pinned-host staging
 
 ### Backend selection is owner-wide and state-atomic
 
-CPU is the default. In v1.1.0, `mp.gpu.set_backend("cpu")` and
+CPU is the default. In v1.2.0, `mp.gpu.set_backend("cpu")` and
 `mp.gpu.set_backend("cuda")` are explicit user choices; `auto` is rejected.
 A `cuda` choice is also an all-or-nothing request: runtime, device assignment,
 memory-capacity, or supported-time-step preflight failure raises before the
@@ -375,16 +415,19 @@ time step is therefore entirely CPU or entirely CUDA for that fields owner;
 gpmeep does not silently execute an unsupported chunk on the CPU after
 partially advancing other chunks on CUDA.
 
-Before the high-level solver initializes, the recommendation guard estimates
+At the first `Simulation.run`, the recommendation guard estimates
 rank-local grid work, known run length, source/monitor work, launch and transfer
 cost, device memory, and MPI/GPU topology. It advises CPU or CUDA but never
-changes the explicit choice. The first mismatch requires the exact,
+changes the explicit choice. When `MEEP_GPU_BACKEND_MISMATCH=error` is set,
+the first mismatch requires the exact,
 reason-bearing acknowledgement described above. The exact challenge is
 one-shot and cannot be replayed. The default bounded scope belongs only to the
 same `Simulation` object. A separate `scope="process"` opt-in can cover later
-simulation objects only when their complete policy class and MPI/GPU topology
-match the explicitly accepted class. The current reference floor is
-524,288 local cells for one serial FDTD worker per MPI rank, but this is a
+run lengths and simulation objects when their backend pair, reason class,
+threshold row, policy version and MPI topology
+match the explicitly accepted class. The size floor depends on dimensionality
+and dispersive media, using stored cells per rank after symmetry reduction; see
+the [threshold table](doc/docs/GPMEEP_GPU_CROSSOVER.md). Each threshold is a
 versioned calibration input rather than an application API or a speed
 guarantee. Unknown stopping duration, Python/optimizer work, output cost, and
 machine-specific contention can still require an end-to-end measurement.
@@ -392,13 +435,17 @@ machine-specific contention can still require an end-to-end measurement.
 Each reusable scope cache holds at most 32 entries and is never inherited as
 an authorization by a forked child. Under the default scope, a different
 `Simulation` requires a new exact warning. Under explicit process scope,
-backend direction, policy classification, MPI topology, policy version, or
-threshold-category change still requires a new exact warning and
-acknowledgement. CUDA environment/device failures remain
+backend direction, reason class, threshold row, MPI topology or policy version changes still
+require a new exact warning and acknowledgement. Workload size, run length,
+counts, memory estimate and confidence changes do not invalidate process reuse.
+Process reuse records `acknowledgement_reused_by_class=true` alongside the
+original reason and origin cohort digest. CUDA environment/device failures remain
 non-acknowledgeable. For diagnostic same-binary
 A/B measurements only, set
-`MEEP_GPU_DISABLE_BACKEND_ACK_SCOPE_CACHE=1` to restore an exact warning for
-every mismatched run; this is not recommended for normal production use.
+`MEEP_GPU_DISABLE_BACKEND_ACK_SCOPE_CACHE=1` to disable both simulation and
+process reuse. With `MEEP_GPU_BACKEND_MISMATCH=error`, this restores
+an exact challenge for every mismatched run; unset or explicit `warn` still
+accepts mismatches without cache reuse.
 
 The first policy attempt for a live `Simulation` obtains the complete CUDA
 device inventory from one coherent native snapshot. Repeated `run` calls on
@@ -654,32 +701,13 @@ measurements are in the [CPU/automatic/CUDA guide](doc/docs/GPMEEP_GPU_CROSSOVER
   not a proof of every upstream callback or parameter combination. See the
   feature matrix for exact claims and known limits.
 
-The v1.0.3 line was opened for confirmed binary compatibility and packaging
-defects observed in a production deployment. It does not introduce a
-speculative kernel or MPI transport rewrite. Structural GPU changes remain
-separate explicitly approved v1.1.0 candidates.
+## Source and binary releases
 
-The active v1.1.0 development branch is governed by a fail-closed
-[development plan](doc/docs/GPMEEP_V1_1_0_DEVELOPMENT_PLAN.md). In that line,
-backend choice remains the user's: the recommendation system may stop a
-mismatched first attempt and require acknowledgement, but it may not switch
-CPU/CUDA automatically. GPU-slower-than-CPU cases must be classified with
-profiling evidence; gpmeep engine/design overhead is an optimization and
-release-gate issue, not a condition that can be closed by a warning.
-Candidate construction and publication are separate authorities: the receipt
-inside a candidate package can authorize only the build, while an external
-post-package receipt binds the exact qualified package SHA-256 before any tag
-or upload. See the [v1.1.0 release-trust procedure](doc/docs/GPMEEP_V1_1_0_RELEASE_TRUST.md).
-
-The full development history and authoritative source release remain in the
-private `iverydj/gpmeep` repository. Validated public releases are published
-through
-[`iverydj/gpmeep-releases`](https://github.com/iverydj/gpmeep-releases).
-Each release tag there points to a source snapshot authorized from the private
-development tree and accompanies checksum-bound immutable release assets. The
-public repository does not run the private development workflow or qualify a
-candidate; it publishes already accepted source, packages, documentation, and
-release evidence.
+The [public repository](https://github.com/iverydj/gpmeep-releases) provides
+source snapshots. For v1.2.0, see the [release notes](doc/docs/GPMEEP_V1_2_0_RELEASE_NOTES.md)
+and [open follow-ups](doc/docs/GPMEEP_V1_1_X_FOLLOWUPS.md).
+The package checksum and binary source commit in [PUBLIC_RELEASE.json](PUBLIC_RELEASE.json)
+identify the v1.1.0 binary. The installation command below installs that version.
 
 Public publication additionally follows the
 [privacy-clean release policy](doc/docs/GPMEEP_PUBLIC_RELEASE_POLICY.md).
@@ -687,7 +715,7 @@ Legacy identical-tree mirror controllers must not be used for this public
 target: raw evidence remains private, and all public refs/assets must pass a
 privacy gate independently of numerical/package qualification.
 
-The v1 release target is a checksum-locked Linux x86-64 Conda package and a
+The latest binary (v1.1.0) is a checksum-locked Linux x86-64 Conda package and a
 one-command installer into a dedicated environment. Runtime release validation
 currently covers RTX 3090 Ti (sm86); the CUDA 12.4 portable build policy emits
 native sm60+ targets exposed by nvcc and newest-architecture PTX. Scheme and
@@ -707,7 +735,7 @@ co-installation with official `pymeep` are intentionally unsupported.
 - [v1.1.0 candidate and release trust procedure](doc/docs/GPMEEP_V1_1_0_RELEASE_TRUST.md)
 - [future portability TODO](doc/docs/GPMEEP_FUTURE_TODO.md)
 
-After downloading the v1 Conda package and its `.sha256` sidecar into a
+After downloading the v1.1.0 Conda package and its `.sha256` sidecar into a
 `downloads/` directory that is separate from the builder's `dist/` output:
 
 ```sh
@@ -740,6 +768,8 @@ including the release version, is in [`CITATION.cff`](CITATION.cff) (GitHub's
   author  = {Yi, Dong-Joon},
   title   = {gpmeep: CUDA-accelerated, multi-GPU Meep distribution},
   url     = {https://github.com/iverydj/gpmeep-releases},
+  version = {1.2.0},
+  date    = {2026-12-27},
   license = {GPL-2.0-or-later}
 }
 ```

@@ -32,7 +32,7 @@ PHASES = (
 DISPATCH_BACKENDS = ("cpu", "cuda")
 CHILD_SCHEMA = "gpmeep-v110-qualified-child-runtime-v10"
 POLICY_TELEMETRY_SCHEMA = "gpmeep-v110-backend-recommendation-v3"
-POLICY_VERSION = "gpmeep-v110-explicit-backend-guard-v24"
+POLICY_VERSION = "gpmeep-v110-explicit-backend-guard-v32"
 POLICY_RUN_KEYS = {
     "schema",
     "selected_backend",

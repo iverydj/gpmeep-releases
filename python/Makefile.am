@@ -42,6 +42,7 @@ TESTS =                                        \
     $(TEST_DIR)/test_3rd_harm_1d.py            \
     $(TEST_DIR)/test_absorber_1d.py            \
     $(TEST_DIR)/test_antenna_radiation.py      \
+    $(TEST_DIR)/test_backend_memory_estimate.py \
     $(TEST_DIR)/test_backend_policy.py         \
     $(TEST_DIR)/test_backend_policy_mpi.py     \
     $(TEST_DIR)/test_array_metadata.py         \

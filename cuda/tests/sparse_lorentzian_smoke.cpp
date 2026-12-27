@@ -153,6 +153,9 @@ void check_compaction_fixture(const meep_cuda::index_space_fp32 &space,
   material.gamma_previous = 0.87f;
   material.omega_dt_squared = 0.12f;
   material.omega_dt_squared_denominator = 0.12f;
+  material.kappa = 0.2083f;
+  material.cp = 0.1092f;
+  material.ce = 0.1092f;
   const std::size_t block_count =
       meep_cuda::lorentzian_sparse_compaction_block_count(point_count);
   std::vector<std::uint32_t> zero_counts(block_count, 0);
@@ -254,7 +257,7 @@ void check_device_coefficient_matrix() {
       -std::numeric_limits<float>::infinity(),
       std::numeric_limits<float>::quiet_NaN()};
   for (int state = 0; state < 2; ++state)
-    for (int coefficient_index = 0; coefficient_index < 4;
+    for (int coefficient_index = 0; coefficient_index < 7;
          ++coefficient_index)
       for (const float value : values) {
         meep_cuda::lorentzian_material_fp32 material{};
@@ -263,17 +266,22 @@ void check_device_coefficient_matrix() {
         material.gamma_previous = 0.87f;
         material.omega_dt_squared = 0.12f;
         material.omega_dt_squared_denominator = 0.12f;
+        material.kappa = 0.2083f;
+        material.cp = 0.1092f;
+        material.ce = 0.1092f;
         float *coefficients[] = {
             &material.gamma_inverse,
             &material.gamma_previous,
             &material.omega_dt_squared,
-            &material.omega_dt_squared_denominator};
+            &material.omega_dt_squared_denominator,
+            &material.kappa, &material.cp, &material.ce};
         *coefficients[coefficient_index] = value;
         const meep_cuda::detail::lorentzian_coefficients_fp32 host_tuple = {
             material.gamma_inverse,
             material.gamma_previous,
             material.omega_dt_squared,
-            material.omega_dt_squared_denominator};
+            material.omega_dt_squared_denominator,
+            material.kappa, material.cp, material.ce};
         const bool host_safe =
             meep_cuda::detail::lorentzian_sparse_coefficients_safe_fp32(
                 host_tuple, state != 0);
@@ -343,6 +351,9 @@ void run_state_form(bool increment_state) {
   material.gamma_previous = 0.87f;
   material.omega_dt_squared = 0.12f;
   material.omega_dt_squared_denominator = 0.12f;
+  material.kappa = 0.2083f;
+  material.cp = 0.1092f;
+  material.ce = 0.1092f;
 
   const std::size_t logical_blocks =
       meep_cuda::lorentzian_sparse_compaction_block_count(point_count);
@@ -766,6 +777,7 @@ void run_state_form(bool increment_state) {
   // The device-side coefficient predicate must fail closed independently of
   // the host predicate and classify the complete domain as active.
   meep_cuda::lorentzian_material_fp32 unsafe_material = material;
+  if (increment_state) unsafe_material.ce = std::numeric_limits<float>::quiet_NaN();
   unsafe_material.gamma_inverse = -1.0f;
   unsafe_material.gamma_previous = 1.0f;
   unsafe_material.omega_dt_squared = 0.0f;

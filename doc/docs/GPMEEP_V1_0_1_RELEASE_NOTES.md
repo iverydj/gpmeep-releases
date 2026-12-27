@@ -55,7 +55,7 @@ validation, documentation, and package lifecycle integrity.
 
 The v1.0.1 candidate must still pass a clean package build, fresh-prefix
 installation, CPU/GPU1/GPU2 self-checks, installed AuNP replay, uninstall and
-reinstall lifecycle checks, regression suites, and an independent adversarial
+reinstall lifecycle checks, regression suites, and an adversarial
 audit before publication.
 
 ## Version policy

@@ -61,6 +61,13 @@ class Gpu:
             "reason_class": "hardware_crossover",
             "recommendation_confidence": "high",
             "rank_local_cells": [1000],
+            "extended_directions": 2,
+            "dispersive": False,
+            "minimum_rank_local_cells": 786432,
+            "policy_environment": {"MEEP_GPU_BACKEND_MISMATCH": "error"},
+            "acknowledgement_reused_by_class": False,
+            "workload_fingerprint_exact": False,
+            "workload_fingerprint_non_exact_types": [],
             "run_length": {
                 "kind": "until",
                 "numeric_duration": 5.0,
@@ -82,7 +89,7 @@ class Gpu:
                 "device_identifier": "fixture",
                 "device_ordinal": 0,
             }],
-            "profiler_or_ablation_id": "v110-m1-m2-aunp-crossover-calibration",
+            "profiler_or_ablation_id": "v120-dimension-dispersion-crossover-20261129-2b631771",
             "acknowledgement": self.acknowledged,
             "acknowledgement_allowed": True,
             "acknowledgement_reason": (
@@ -98,7 +105,7 @@ class Gpu:
             "acknowledgement_scope_digest": "6" * 64,
             "workload_fingerprint_evaluated": True,
             "workload_fingerprint": "1" * 64,
-            "recommendation_policy_version": "gpmeep-v110-explicit-backend-guard-v24",
+            "recommendation_policy_version": "gpmeep-v110-explicit-backend-guard-v32",
             "mpi_topology_digest": "2" * 64,
             "native_state_digest": "3" * 64,
             "process_nonce": "4" * 64,
@@ -249,6 +256,8 @@ class SitecustomizeBackendGuardTests(unittest.TestCase):
             child = root / "child.py"
             child.write_text(textwrap.dedent(CHILD), encoding="utf-8")
             environment = {
+                "CUDA_VISIBLE_DEVICES": "",
+                "MEEP_GPU_BACKEND": "cpu",
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                 "PYTHONNOUSERSITE": "1",
                 "PYTHONDONTWRITEBYTECODE": "1",

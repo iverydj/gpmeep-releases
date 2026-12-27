@@ -445,6 +445,10 @@ struct lorentzian_material_fp32 {
   // public descriptor and assign the original seven fields individually.
   // Experiments must remain disabled unless a caller explicitly opts in.
   std::uint32_t options = 0;
+  // Increment-state coefficients; previous-P updates use the four fields above.
+  float kappa = 0;
+  float cp = 0;
+  float ce = 0;
 };
 
 enum lorentzian_option_fp32 : std::uint32_t {
@@ -584,12 +588,16 @@ struct gyrotropic_material_fp32 {
   float gamma_dt;
   float alpha_half;
   float drive_dt;
+  bool increment_state;
+  float kappa[9], cp[9], ce[9];
 };
 
 // Cartesian FP32 gyrotropic Lorentzian, Drude, or saturated (LLG)
 // polarization update. The three polarization arrays are ordered as the
 // primary Yee direction followed by its two cyclic directions. Optional
-// transverse fields use Meep's four-point Yee average. The caller must
+// transverse fields use Meep's four-point Yee average. The previous arrays
+// store increments when material.increment_state is true (except saturated).
+// The caller must
 // provide readable/writable allocation spans for every index decoded from
 // index_space and, for each non-null transverse field, all four neighbor
 // indices implied by field_stride and the corresponding transverse stride.
@@ -669,6 +677,15 @@ struct indexed_value_fp32 {
 // Generic resident-field primitives used by source and polarization phases.
 // copy/subtract accept full contiguous device arrays. indexed_subtract uses
 // atomic subtraction so repeated source indices remain correct.
+// Passed by value: no descriptor allocation or upload on the step path.
+// Longer pole lists use consecutive groups, retaining the rounded result.
+struct polarization_subtractions_fp32 {
+  const float *poles[32];
+  std::size_t size;
+};
+void copy_subtract_fp32(float *destination, const float *source,
+                        polarization_subtractions_fp32 poles, std::size_t count,
+                        int threads_per_block = 256);
 void copy_fp32(float *destination, const float *source, std::size_t count,
                int threads_per_block = 256);
 void subtract_fp32(float *destination, const float *source, std::size_t count,

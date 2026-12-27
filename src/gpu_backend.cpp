@@ -38,18 +38,92 @@ namespace gpu {
 namespace detail {
 
 namespace {
+struct step_environment_snapshot {
+  struct entry {
+    bool present = false;
+    std::string value;
+  };
+  entry values[static_cast<std::size_t>(step_environment_key::count)];
+  step_environment_snapshot() {
+    const char *const names[] = {
+        "MEEP_GPU_DISABLE_BATCHED_TILES",
+        "MEEP_GPU_DISABLE_BOUNDARY_DESCRIPTOR_FAST_REPLAY",
+        "MEEP_GPU_DISABLE_BOUNDARY_EH_OVERLAP",
+        "MEEP_GPU_DISABLE_BOUNDARY_GRAPH",
+        "MEEP_GPU_DISABLE_BOUNDARY_PHASE_GRAPH",
+        "MEEP_GPU_DISABLE_BOUNDARY_PLAN_CACHE",
+        "MEEP_GPU_DISABLE_BOUNDARY_PLAN_REPLAY",
+        "MEEP_GPU_DISABLE_BOUNDARY_SPAN_CACHE",
+        "MEEP_GPU_DISABLE_CURL_PHASE_REPLAY",
+        "MEEP_GPU_DISABLE_DFT_NORM_REDUCTION",
+        "MEEP_GPU_DISABLE_DFT_PHASE_SHARING",
+        "MEEP_GPU_DISABLE_DIRECT_BOUNDARY_ZERO",
+        "MEEP_GPU_DISABLE_DIRECT_LOCAL_BOUNDARY",
+        "MEEP_GPU_DISABLE_DIRECT_REMOTE_BOUNDARY",
+        "MEEP_GPU_DISABLE_EAGER_MPI",
+        "MEEP_GPU_DISABLE_HALO_CURL_OVERLAP",
+        "MEEP_GPU_DISABLE_MULTI_MONITOR_DFT_BATCH",
+        "MEEP_GPU_DISABLE_PHASE_BATCHED_CURL",
+        "MEEP_GPU_DISABLE_PHASE_BATCHED_SOURCE",
+        "MEEP_GPU_DISABLE_PHASE_BATCHED_UPDATE_EH",
+        "MEEP_GPU_DISABLE_PHASE_MATERIAL_MIRROR_REUSE",
+        "MEEP_GPU_DISABLE_RECEIVE_PINGPONG",
+        "MEEP_GPU_DISABLE_RESIDENT_LDOS",
+        "MEEP_GPU_DISABLE_SPARSE_LORENTZIAN_PLAN",
+        "MEEP_GPU_DISABLE_STRUCTURED_CURL_GRAPH",
+        "MEEP_GPU_DISABLE_TILE_COALESCING",
+        "MEEP_GPU_DISABLE_ZERO_STATE_LORENTZIAN_ELISION",
+        "MEEP_GPU_ENABLE_BOUNDARY_EH_OVERLAP",
+        "MEEP_GPU_ENABLE_CURL_PHASE_REPLAY",
+        "MEEP_GPU_ENABLE_HALO_CURL_OVERLAP",
+        "MEEP_GPU_ENABLE_MULTI_MONITOR_DFT_BATCH",
+        "MEEP_GPU_ENABLE_PHASE_BATCHED_CURL",
+        "MEEP_GPU_ENABLE_PHASE_BATCHED_SOURCE",
+        "MEEP_GPU_ENABLE_PHASE_BATCHED_UPDATE_EH",
+        "MEEP_GPU_ENABLE_SPARSE_LORENTZIAN_PLAN",
+        "MEEP_GPU_ENABLE_STRUCTURED_CURL_GRAPH",
+        "MEEP_GPU_ENABLE_ZERO_STATE_LORENTZIAN_ELISION",
+        "MEEP_GPU_HALO_CURL_MIN_INTERIOR_POINTS",
+        "MEEP_GPU_DISABLE_RESIDENT_NEAR2FAR",
+        "MEEP_GPU_DEBUG_HALO_CURL_OVERLAP",
+        "MEEP_GPU_DEBUG_BOUNDARY_EH_OVERLAP",
+    };
+    for (std::size_t i = 0; i < static_cast<std::size_t>(step_environment_key::count); ++i) {
+      const char *value = std::getenv(names[i]);
+      values[i].present = value != nullptr;
+      if (value) values[i].value = value;
+    }
+  }
+};
 
-bool exact_opt_in_without_disable(const char *enable_name,
-                                  const char *disable_name) noexcept {
-  const char *enabled = std::getenv(enable_name);
+step_environment_snapshot &step_environment_values() {
+  static step_environment_snapshot values;
+  return values;
+}
+} // namespace
+
+const char *step_environment(step_environment_key key) {
+  const auto &entry = step_environment_values().values[static_cast<std::size_t>(key)];
+  return entry.present ? entry.value.c_str() : nullptr;
+}
+
+void refresh_step_environment_for_testing() {
+  step_environment_values() = step_environment_snapshot();
+}
+
+namespace {
+
+bool exact_opt_in_without_disable(step_environment_key enable_name,
+                                  step_environment_key disable_name) noexcept {
+  const char *enabled = step_environment(enable_name);
   return enabled && enabled[0] == '1' && enabled[1] == '\0' &&
-         std::getenv(disable_name) == nullptr;
+         step_environment(disable_name) == nullptr;
 }
 
 bool zero_state_lorentzian_elision_opted_in() noexcept {
   return exact_opt_in_without_disable(
-      "MEEP_GPU_ENABLE_ZERO_STATE_LORENTZIAN_ELISION",
-      "MEEP_GPU_DISABLE_ZERO_STATE_LORENTZIAN_ELISION");
+      gpu::detail::step_environment_key::enable_zero_state_lorentzian_elision,
+      gpu::detail::step_environment_key::disable_zero_state_lorentzian_elision);
 }
 
 enum class sparse_lorentzian_control_token : std::uint8_t {
@@ -60,18 +134,18 @@ enum class sparse_lorentzian_control_token : std::uint8_t {
 sparse_lorentzian_control_token
 sparse_lorentzian_control_from_environment() noexcept {
   return exact_opt_in_without_disable(
-             "MEEP_GPU_ENABLE_SPARSE_LORENTZIAN_PLAN",
-             "MEEP_GPU_DISABLE_SPARSE_LORENTZIAN_PLAN")
+             gpu::detail::step_environment_key::enable_sparse_lorentzian_plan,
+             gpu::detail::step_environment_key::disable_sparse_lorentzian_plan)
              ? sparse_lorentzian_control_token::enabled
              : sparse_lorentzian_control_token::disabled;
 }
 
 phase_batch_mode phase_batch_mode_from_environment(
-    const char *enable_name, const char *disable_name,
+    step_environment_key enable_name, step_environment_key disable_name,
     phase_batch_mode unset_mode) noexcept {
-  if (std::getenv(disable_name) != nullptr)
+  if (step_environment(disable_name) != nullptr)
     return phase_batch_mode::disabled;
-  const char *enabled = std::getenv(enable_name);
+  const char *enabled = step_environment(enable_name);
   if (!enabled) return unset_mode;
   return enabled[0] == '1' && enabled[1] == '\0'
              ? phase_batch_mode::forced
@@ -90,15 +164,15 @@ bool inject_eigenmode_failure_for_testing(const char *stage) noexcept {
 
 phase_batch_mode phase_batched_curl_mode() noexcept {
   return phase_batch_mode_from_environment(
-      "MEEP_GPU_ENABLE_PHASE_BATCHED_CURL",
-      "MEEP_GPU_DISABLE_PHASE_BATCHED_CURL",
+      gpu::detail::step_environment_key::enable_phase_batched_curl,
+      gpu::detail::step_environment_key::disable_phase_batched_curl,
       phase_batch_mode::automatic);
 }
 
 bool structured_curl_graph_opted_in() noexcept {
   if (!exact_opt_in_without_disable(
-          "MEEP_GPU_ENABLE_STRUCTURED_CURL_GRAPH",
-          "MEEP_GPU_DISABLE_STRUCTURED_CURL_GRAPH"))
+          gpu::detail::step_environment_key::enable_structured_curl_graph,
+          gpu::detail::step_environment_key::disable_structured_curl_graph))
     return false;
   // The historical phase kernel is a distinct implementation with qualified
   // regressions. If it is explicitly forced, keep that experiment authoritative
@@ -108,15 +182,15 @@ bool structured_curl_graph_opted_in() noexcept {
 
 phase_batch_mode phase_batched_update_eh_mode() noexcept {
   return phase_batch_mode_from_environment(
-      "MEEP_GPU_ENABLE_PHASE_BATCHED_UPDATE_EH",
-      "MEEP_GPU_DISABLE_PHASE_BATCHED_UPDATE_EH",
+      gpu::detail::step_environment_key::enable_phase_batched_update_eh,
+      gpu::detail::step_environment_key::disable_phase_batched_update_eh,
       phase_batch_mode::automatic);
 }
 
 phase_batch_mode dft_multi_monitor_batch_mode() noexcept {
   return phase_batch_mode_from_environment(
-      "MEEP_GPU_ENABLE_MULTI_MONITOR_DFT_BATCH",
-      "MEEP_GPU_DISABLE_MULTI_MONITOR_DFT_BATCH",
+      gpu::detail::step_environment_key::enable_multi_monitor_dft_batch,
+      gpu::detail::step_environment_key::disable_multi_monitor_dft_batch,
       phase_batch_mode::automatic);
 }
 
@@ -132,8 +206,8 @@ bool automatic_dft_multi_monitor_batch_selected(
 
 bool phase_batched_source_opted_in() noexcept {
   return exact_opt_in_without_disable(
-      "MEEP_GPU_ENABLE_PHASE_BATCHED_SOURCE",
-      "MEEP_GPU_DISABLE_PHASE_BATCHED_SOURCE");
+      gpu::detail::step_environment_key::enable_phase_batched_source,
+      gpu::detail::step_environment_key::disable_phase_batched_source);
 }
 
 bool automatic_phase_batch_selected(
@@ -166,28 +240,27 @@ bool automatic_phase_batch_selected(
 
 bool automatic_curl_phase_batch_selected(
     std::size_t operation_count, std::size_t logical_block_count,
-    std::size_t maximum_operation_block_count,
-    int multiprocessor_count) noexcept {
-  // The fused curl kernel saves launches, but its phase-wide block map adds
-  // one lookup to every block and collection itself is not free.  Production
-  // examples show a useful launch-bound region when the *whole* phase fits in
-  // roughly 24 logical blocks per SM.  Unlike the E/H rule above, do not
-  // multiply this budget by operation count: doing so admitted the large
-  // synthetic grids where the historical fused path regressed badly.
-  constexpr std::size_t minimum_operations = 4;
-  constexpr std::size_t maximum_phase_blocks_per_sm = 24;
-  constexpr std::size_t maximum_operation_blocks_per_sm = 12;
+    std::size_t maximum_operation_block_count) noexcept {
+  // A phase saves operation_count - 1 launches and pays a block-map lookup
+  // per logical block. The 2026-11-29 RTX 3090 Ti PML-box sweep favors batching
+  // through 192^3 and 1024^2, but not at 256^3 or 2048^2 and above. A budget
+  // of 1100 blocks per saved launch admits those wins (192^3 needs 1038),
+  // while still rejecting the historical 8-operation, 8192-block stress
+  // phase. The old whole-phase and largest-operation SM limits rejected
+  // profitable interior chunks. No cross-device evidence supports SM scaling
+  // for this launch/lookup tradeoff. Three operations admit the 1D PML box.
+  constexpr std::size_t minimum_operations = 3;
+  constexpr std::size_t maximum_blocks_per_saved_launch = 1100;
   if (operation_count < minimum_operations || logical_block_count == 0 ||
-      maximum_operation_block_count == 0 || multiprocessor_count <= 0 ||
+      maximum_operation_block_count == 0 ||
       maximum_operation_block_count > logical_block_count)
     return false;
-  const std::size_t sms = static_cast<std::size_t>(multiprocessor_count);
-  if (sms > std::numeric_limits<std::size_t>::max() /
-                maximum_phase_blocks_per_sm)
+  const std::size_t saved_launches = operation_count - 1;
+  if (saved_launches > std::numeric_limits<std::size_t>::max() /
+                          maximum_blocks_per_saved_launch)
     return false;
-  return logical_block_count <= sms * maximum_phase_blocks_per_sm &&
-         maximum_operation_block_count <=
-             sms * maximum_operation_blocks_per_sm;
+  return logical_block_count <=
+         saved_launches * maximum_blocks_per_saved_launch;
 }
 
 std::uint64_t next_saturating_boundary_topology_generation(
@@ -559,6 +632,9 @@ struct resident_cache {
     std::uint64_t field_upload_epoch = 0;
     std::uint64_t allocation_generation = 0;
     std::uint64_t control_generation = 0;
+    std::uint32_t kappa_bits = 0;
+    std::uint32_t cp_bits = 0;
+    std::uint32_t ce_bits = 0;
     std::uint32_t gamma_inverse_bits = 0;
     std::uint32_t gamma_previous_bits = 0;
     std::uint32_t omega_dt_squared_bits = 0;
@@ -616,6 +692,7 @@ struct resident_cache {
   std::size_t index_capacity;
   int device_ordinal;
   std::uint64_t epoch;
+  boundary_preparation boundary_prepared;
   std::uint64_t allocation_generation;
   bool phase_active;
 
@@ -905,6 +982,7 @@ std::atomic<std::uint64_t> boundary_execution_local_replay_empty(0);
 std::atomic<std::uint64_t> boundary_execution_local_replay_work(0);
 std::atomic<std::uint64_t> boundary_execution_local_failures(0);
 std::atomic<std::uint64_t> boundary_execution_local_descriptor_rebuild_attempts(0);
+std::atomic<std::uint64_t> boundary_execution_prepare_reuses(0);
 std::atomic<std::uint64_t> boundary_execution_prepare_calls(0);
 std::atomic<std::uint64_t> boundary_execution_prepare_failures(0);
 std::atomic<std::uint64_t> boundary_execution_prepared_arrays(0);
@@ -2771,9 +2849,7 @@ void flush_pending_curl_phase() {
       (collection.mode == detail::phase_batch_mode::automatic &&
        detail::automatic_curl_phase_batch_selected(
            collection.operations.size(), total_block_count,
-           maximum_operation_block_count,
-           phase_batch_multiprocessor_count(
-               collection.device_ordinal)));
+           maximum_operation_block_count));
   if (collection.mode == detail::phase_batch_mode::automatic) {
     phase_curl_automatic_checks.fetch_add(1, std::memory_order_relaxed);
     (use_phase_kernel ? phase_curl_automatic_selected
@@ -4607,6 +4683,9 @@ bool sparse_lorentzian_identity_equal(
          left.field_upload_epoch == right.field_upload_epoch &&
          left.allocation_generation == right.allocation_generation &&
          left.control_generation == right.control_generation &&
+         left.kappa_bits == right.kappa_bits &&
+         left.cp_bits == right.cp_bits &&
+         left.ce_bits == right.ce_bits &&
          left.gamma_inverse_bits == right.gamma_inverse_bits &&
          left.gamma_previous_bits == right.gamma_previous_bits &&
          left.omega_dt_squared_bits == right.omega_dt_squared_bits &&
@@ -4690,6 +4769,7 @@ void quarantine_resident_device_storage(
     detail::resident_cache *cache) noexcept {
   if (!cache) return;
   cache->prepared_span_resolutions.clear();
+  cache->boundary_prepared.valid = false;
   mark_sparse_lorentzian_execution_ineligible(cache);
   cache->sparse_lorentzian_permanent_dense_lock = true;
   cache->sparse_lorentzian_teardown_incomplete = true;
@@ -4885,6 +4965,9 @@ make_sparse_lorentzian_identity(
   identity.allocation_generation = cache->allocation_generation;
   identity.control_generation =
       cache->sparse_lorentzian_control_generation;
+  identity.kappa_bits = sparse_lorentzian_float_bits(material.kappa);
+  identity.cp_bits = sparse_lorentzian_float_bits(material.cp);
+  identity.ce_bits = sparse_lorentzian_float_bits(material.ce);
   identity.gamma_inverse_bits =
       sparse_lorentzian_float_bits(material.gamma_inverse);
   identity.gamma_previous_bits =
@@ -5276,6 +5359,7 @@ void clear_device_buffers(detail::resident_cache *cache,
       (cache->ldos_plan_buffers[1].device_pointer ? 1u : 0u) +
       (cache->index_pointer ? 1u : 0u);
   cache->prepared_span_resolutions.clear();
+  cache->boundary_prepared.valid = false;
   for (auto &entry : cache->mirrors)
     meep_cuda::free_device(entry.second.device_pointer);
   cache->mirrors.clear();
@@ -5407,6 +5491,7 @@ void begin_resident_phase(detail::resident_cache *cache) {
           "Meep CUDA could not quiesce sparse Lorentzian state at epoch "
           "exhaustion");
     cache->sparse_lorentzian_permanent_dense_lock = true;
+    cache->boundary_prepared.valid = false;
     for (auto &entry : cache->mirrors)
       entry.second.uploaded_epoch = 0;
     cache->epoch = 1;
@@ -5440,6 +5525,7 @@ void *ensure_resident_mirror(
           "Meep CUDA could not retire sparse Lorentzian state before "
           "replacing a resident mirror");
     cache->prepared_span_resolutions.clear();
+    cache->boundary_prepared.valid = false;
     meep_cuda::free_device(found->second.device_pointer);
     cache->mirror_intervals.erase(
         reinterpret_cast<std::uintptr_t>(host_pointer));
@@ -5475,6 +5561,7 @@ void *ensure_resident_mirror(
             : meep_cuda::allocate_device_bytes(bytes);
     created.bytes = bytes;
     cache->prepared_span_resolutions.clear();
+    cache->boundary_prepared.valid = false;
     try {
       found = cache->mirrors.emplace(host_pointer, created).first;
       cache->mirror_intervals.emplace(
@@ -5636,7 +5723,7 @@ resolved_resident_range resolve_prepared_resident_span(
   // allocation identities have saturated. A hit reuses only range validation;
   // the caller must check host/device authority on every invocation.
   const bool enabled = cache->allocation_generation != 0 &&
-      std::getenv("MEEP_GPU_DISABLE_BOUNDARY_SPAN_CACHE") == nullptr;
+      gpu::detail::step_environment(gpu::detail::step_environment_key::disable_boundary_span_cache) == nullptr;
   if (!enabled) {
     boundary_execution_span_cache_bypasses.fetch_add(1, std::memory_order_relaxed);
     return resolve_resident_range(cache, host_address, bytes, true,
@@ -5745,6 +5832,7 @@ void finish_resident_phase(detail::resident_cache *cache,
     sync_resident_mirrors_to_host(cache);
     // Once an owned phase returns control to host code, automatic mixed
     // CPU/CUDA execution must assume every clean host mirror can change.
+    cache->boundary_prepared.valid = false;
     for (auto &entry : cache->mirrors)
       entry.second.uploaded_epoch = 0;
   }
@@ -5777,6 +5865,7 @@ void sync_and_invalidate_all_resident_caches() {
       meep_cuda::select_device(cache->device_ordinal);
       sync_resident_mirrors_to_host(cache);
     }
+    cache->boundary_prepared.valid = false;
     for (auto &mirror : cache->mirrors)
       mirror.second.uploaded_epoch = 0;
   }
@@ -6345,7 +6434,8 @@ boundary_execution_statistics get_boundary_execution_statistics() noexcept {
       boundary_execution_plan_staged.load(std::memory_order_relaxed),
       boundary_execution_span_cache_hits.load(std::memory_order_relaxed),
       boundary_execution_span_cache_misses.load(std::memory_order_relaxed),
-      boundary_execution_span_cache_bypasses.load(std::memory_order_relaxed)};
+      boundary_execution_span_cache_bypasses.load(std::memory_order_relaxed),
+      boundary_execution_prepare_reuses.load(std::memory_order_relaxed)};
 }
 
 material_phasing_statistics get_material_phasing_statistics() noexcept {
@@ -6759,6 +6849,7 @@ void reset_dispatch_statistics() noexcept {
   boundary_execution_local_replay_work.store(0, std::memory_order_relaxed);
   boundary_execution_local_failures.store(0, std::memory_order_relaxed);
   boundary_execution_local_descriptor_rebuild_attempts.store(0, std::memory_order_relaxed);
+  boundary_execution_prepare_reuses.store(0, std::memory_order_relaxed);
   boundary_execution_prepare_calls.store(0, std::memory_order_relaxed);
   boundary_execution_prepare_failures.store(0, std::memory_order_relaxed);
   boundary_execution_prepared_arrays.store(0, std::memory_order_relaxed);
@@ -7223,6 +7314,11 @@ void record_local_boundary_path(local_boundary_path path) noexcept {
 void record_local_boundary_rebuild_attempt() noexcept {
   boundary_execution_local_descriptor_rebuild_attempts.fetch_add(
       1, std::memory_order_relaxed);
+}
+
+void record_boundary_prepare_reuse() noexcept {
+  boundary_execution_prepare_calls.fetch_add(1, std::memory_order_relaxed);
+  boundary_execution_prepare_reuses.fetch_add(1, std::memory_order_relaxed);
 }
 
 void record_boundary_prepare(std::uint64_t arrays, std::uint64_t nanoseconds,
@@ -8138,9 +8234,9 @@ resident_curl_phase_batch::~resident_curl_phase_batch() {
 bool resident_curl_phase_batch::replay_if_ready() {
 #if MEEP_HAVE_CUDA
   const char *explicit_enable =
-      std::getenv("MEEP_GPU_ENABLE_CURL_PHASE_REPLAY");
+      gpu::detail::step_environment(gpu::detail::step_environment_key::enable_curl_phase_replay);
   if (!active_ ||
-      std::getenv("MEEP_GPU_DISABLE_CURL_PHASE_REPLAY") != nullptr ||
+      gpu::detail::step_environment(gpu::detail::step_environment_key::disable_curl_phase_replay) != nullptr ||
       (explicit_enable && std::strcmp(explicit_enable, "1") != 0))
     return false;
   curl_phase_collection &collection = pending_curl_phase;
@@ -9137,6 +9233,7 @@ void prepare_resident_host_writes_for_owner(
         mirrors.end())
       mirrors.push_back(resolved.mirror);
   }
+  cache->boundary_prepared.valid = false;
   for (resident_cache::mirror *mirror : mirrors)
     mirror->uploaded_epoch = 0;
 #else
@@ -9196,6 +9293,7 @@ void reset_resident_cache_for_owner_reusing_allocations(
         std::make_pair(entry.second.bytes,
                        entry.second.device_pointer));
   cache->prepared_span_resolutions.clear();
+  cache->boundary_prepared.valid = false;
   cache->mirrors.clear();
   cache->mirror_intervals.clear();
   cache->validated_source_profiles.clear();
@@ -9653,6 +9751,7 @@ void discard_resident_mirror_for_owner(const void *owner,
   clear_near2far_plans_for_cache(cache);
   clear_dft_materialization_plans_for_cache_locked(registry, cache);
   cache->prepared_span_resolutions.clear();
+  cache->boundary_prepared.valid = false;
   meep_cuda::free_device(mirror->second.device_pointer);
   cache->mirror_intervals.erase(
       reinterpret_cast<std::uintptr_t>(host_pointer));
@@ -9721,6 +9820,7 @@ void discard_resident_source_profile_for_owner(
     const auto mirror = cache->mirrors.find(key);
     if (mirror == cache->mirrors.end()) return;
     cache->prepared_span_resolutions.clear();
+    cache->boundary_prepared.valid = false;
     // Retain enough exact-size buffers for common multi-profile replacement,
     // but bound both count and bytes for applications that change a volume
     // source's extent indefinitely. Oversized profiles are freed immediately.
@@ -9928,8 +10028,7 @@ void resident_gather_boundary_fp32(
   const bool replay_enabled =
       replay_token && replay_token->topology_identity() &&
       replay_token->topology_generation() != 0 &&
-      std::getenv(
-          "MEEP_GPU_DISABLE_BOUNDARY_DESCRIPTOR_FAST_REPLAY") == nullptr;
+      gpu::detail::step_environment(gpu::detail::step_environment_key::disable_boundary_descriptor_fast_replay) == nullptr;
   bool fast_replay =
       replay_enabled && plan.device_pointer &&
       plan.operation_count == scalar_count &&
@@ -10056,7 +10155,7 @@ void resident_gather_boundary_fp32(
 
   if (fast_replay) device_buffer_reuses.fetch_add(1);
 
-  if (std::getenv("MEEP_GPU_DISABLE_DIRECT_REMOTE_BOUNDARY") == nullptr)
+  if (gpu::detail::step_environment(gpu::detail::step_environment_key::disable_direct_remote_boundary) == nullptr)
     meep_cuda::apply_nonalias_boundary_fp32(
         static_cast<const meep_cuda::boundary_operation_fp32 *>(
             plan.device_pointer),
@@ -10083,11 +10182,11 @@ void resident_gather_boundary_fp32(
 
 #if MEEP_HAVE_CUDA
 bool boundary_phase_graph_algorithms_enabled() noexcept {
-  return std::getenv("MEEP_GPU_DISABLE_BOUNDARY_PHASE_GRAPH") == nullptr &&
-         std::getenv("MEEP_GPU_DISABLE_BOUNDARY_GRAPH") == nullptr &&
-         std::getenv("MEEP_GPU_DISABLE_DIRECT_BOUNDARY_ZERO") == nullptr &&
-         std::getenv("MEEP_GPU_DISABLE_DIRECT_LOCAL_BOUNDARY") == nullptr &&
-         std::getenv("MEEP_GPU_DISABLE_DIRECT_REMOTE_BOUNDARY") == nullptr;
+  return gpu::detail::step_environment(gpu::detail::step_environment_key::disable_boundary_phase_graph) == nullptr &&
+         gpu::detail::step_environment(gpu::detail::step_environment_key::disable_boundary_graph) == nullptr &&
+         gpu::detail::step_environment(gpu::detail::step_environment_key::disable_direct_boundary_zero) == nullptr &&
+         gpu::detail::step_environment(gpu::detail::step_environment_key::disable_direct_local_boundary) == nullptr &&
+         gpu::detail::step_environment(gpu::detail::step_environment_key::disable_direct_remote_boundary) == nullptr;
 }
 
 bool boundary_transfer_plan_generations_match(
@@ -10496,8 +10595,7 @@ void resident_scatter_boundary_fp32(
   const bool replay_enabled =
       replay_token && replay_token->topology_identity() &&
       replay_token->topology_generation() != 0 &&
-      std::getenv(
-          "MEEP_GPU_DISABLE_BOUNDARY_DESCRIPTOR_FAST_REPLAY") == nullptr;
+      gpu::detail::step_environment(gpu::detail::step_environment_key::disable_boundary_descriptor_fast_replay) == nullptr;
   bool fast_replay =
       replay_enabled && plan.device_pointer &&
       plan.operation_count == operation_count &&
@@ -10667,7 +10765,7 @@ void resident_scatter_boundary_fp32(
   for (const auto &entry : plan.writable_mirrors)
     (void)resident_device_address(entry.first, entry.second, true);
 
-  if (std::getenv("MEEP_GPU_DISABLE_DIRECT_REMOTE_BOUNDARY") == nullptr)
+  if (gpu::detail::step_environment(gpu::detail::step_environment_key::disable_direct_remote_boundary) == nullptr)
     meep_cuda::apply_nonalias_boundary_fp32(
         static_cast<const meep_cuda::boundary_operation_fp32 *>(
             plan.device_pointer),
@@ -11942,12 +12040,6 @@ void resident_update_lorentzian_fp32(
   }
   const bool zero_state_elision_enabled =
       zero_state_lorentzian_elision_opted_in();
-  const bool zero_state_elision_inspectable =
-      zero_state_elision_enabled && !material.offdiagonal1 &&
-      !material.offdiagonal2 && std::isfinite(material.gamma_inverse) &&
-      std::isfinite(material.gamma_previous) &&
-      std::isfinite(material.omega_dt_squared) &&
-      std::isfinite(material.omega_dt_squared_denominator);
   const meep_cuda::lorentzian_material_fp32 device_material = {
       static_cast<const float *>(device_sigma),
       static_cast<const float *>(device_sigma1),
@@ -11958,14 +12050,21 @@ void resident_update_lorentzian_fp32(
       material.omega_dt_squared_denominator,
       zero_state_elision_enabled
           ? meep_cuda::lorentzian_elide_bit_identical_positive_zero_fp32
-          : 0U};
+          : 0U,
+      material.kappa, material.cp, material.ce};
   const bool increment_state =
       state_kind == lorentzian_state_kind::increment;
   const meep_cuda::detail::lorentzian_coefficients_fp32 coefficients = {
       device_material.gamma_inverse,
       device_material.gamma_previous,
       device_material.omega_dt_squared,
-      device_material.omega_dt_squared_denominator};
+      device_material.omega_dt_squared_denominator,
+      device_material.kappa, device_material.cp, device_material.ce};
+  const bool zero_state_elision_inspectable =
+      zero_state_elision_enabled && !material.offdiagonal1 &&
+      !material.offdiagonal2 &&
+      meep_cuda::detail::lorentzian_coefficients_finite_fp32(
+          coefficients, increment_state);
   const meep_cuda::index_space_fp32 sparse_index_space =
       device_index_space(index_space);
   // Meep supplies neighboring component pointers whenever those components
@@ -12161,7 +12260,8 @@ void resident_update_gyrotropic_fp32(
     const float *field2, std::size_t array_count,
     const index_space_fp32 &index_space, std::ptrdiff_t field_stride,
     std::ptrdiff_t stride1, std::ptrdiff_t stride2,
-    const gyrotropic_material_fp32 &material) {
+    const gyrotropic_material_fp32 &material,
+    lorentzian_state_kind state_kind) {
 #if MEEP_HAVE_CUDA
   if (!cache || !cache->phase_active)
     throw std::logic_error(
@@ -12214,10 +12314,14 @@ void resident_update_gyrotropic_fp32(
       material.omega_dt,
       material.gamma_dt,
       material.alpha_half,
-      material.drive_dt};
+      material.drive_dt,
+      state_kind == lorentzian_state_kind::increment};
   for (int entry = 0; entry < 9; ++entry) {
     device_material.inverse[entry] = material.inverse[entry];
     device_material.gyro[entry] = material.gyro[entry];
+    device_material.kappa[entry] = material.kappa[entry];
+    device_material.cp[entry] = material.cp[entry];
+    device_material.ce[entry] = material.ce[entry];
   }
   meep_cuda::update_gyrotropic_structured_fp32(
       static_cast<float *>(device_polarization0),
@@ -12257,6 +12361,7 @@ void resident_update_gyrotropic_fp32(
   (void)stride1;
   (void)stride2;
   (void)material;
+  (void)state_kind;
   throw std::runtime_error(
       "Meep CUDA resident gyrotropic update called in a CPU-only build");
 #endif
@@ -12720,6 +12825,61 @@ void resident_update_multilevel_fp32(
 #endif
 }
 
+boundary_preparation &resident_boundary_preparation(resident_cache *cache) {
+#if MEEP_HAVE_CUDA
+  if (!cache || !cache->phase_active)
+    throw std::logic_error("Meep CUDA boundary preparation requires an active phase");
+  require_resident_cache_accessible(cache, "boundary preparation");
+  boundary_preparation &prepared = cache->boundary_prepared;
+  if (!cache->allocation_generation ||
+      prepared.generation != cache->allocation_generation)
+    prepared.valid = false;
+  prepared.generation = cache->allocation_generation;
+  return prepared;
+#else
+  (void)cache;
+  throw std::runtime_error("Meep CUDA boundary preparation in a CPU-only build");
+#endif
+}
+
+void resident_copy_subtract_fp32(
+    resident_cache *cache, float *destination, const float *source,
+    const std::vector<const float *> &poles, std::size_t count) {
+#if MEEP_HAVE_CUDA
+  if (!cache || !cache->phase_active)
+    throw std::logic_error("Meep CUDA copy/subtract requires an active phase");
+  if (!destination || !source)
+    throw std::invalid_argument("Meep CUDA copy/subtract requires arrays");
+  if (count == 0) return;
+  const std::size_t bytes = checked_bytes(count, sizeof(float), "copy/subtract");
+  float *device_destination = static_cast<float *>(
+      ensure_resident_mirror(cache, destination, bytes));
+  const float *device_source = static_cast<const float *>(
+      ensure_resident_mirror(cache, source, bytes));
+  std::size_t first = 0;
+  do {
+    meep_cuda::polarization_subtractions_fp32 group = {};
+    while (first < poles.size() && group.size < 32) {
+      if (!poles[first])
+        throw std::invalid_argument("Meep CUDA copy/subtract requires poles");
+      group.poles[group.size++] = static_cast<const float *>(
+          ensure_resident_mirror(cache, poles[first++], bytes));
+    }
+    meep_cuda::copy_subtract_fp32(
+        device_destination, device_source, group, count);
+    device_source = device_destination;
+  } while (first < poles.size());
+  mark_device_dirty(cache, destination, bytes);
+#else
+  (void)cache;
+  (void)destination;
+  (void)source;
+  (void)poles;
+  (void)count;
+  throw std::runtime_error("Meep CUDA copy/subtract called in a CPU-only build");
+#endif
+}
+
 void resident_copy_fp32(resident_cache *cache, float *destination,
                         const float *source, std::size_t count) {
 #if MEEP_HAVE_CUDA
@@ -13084,7 +13244,7 @@ bool resident_launch_boundary_plan(const void *owner,
                     "boundary operations");
   meep_cuda::select_device(plan->device_ordinal);
   if (plan->all_sources_null &&
-      std::getenv("MEEP_GPU_DISABLE_DIRECT_BOUNDARY_ZERO") == nullptr) {
+      gpu::detail::step_environment(gpu::detail::step_environment_key::disable_direct_boundary_zero) == nullptr) {
     meep_cuda::zero_boundary_fp32(
         static_cast<const meep_cuda::boundary_operation_fp32 *>(
             plan->device_pointer),
@@ -13092,7 +13252,7 @@ bool resident_launch_boundary_plan(const void *owner,
     boundary_execution_plan_direct_zero.fetch_add(1, std::memory_order_relaxed);
   }
   else if (plan->nonalias_safe &&
-           std::getenv("MEEP_GPU_DISABLE_DIRECT_LOCAL_BOUNDARY") == nullptr) {
+           gpu::detail::step_environment(gpu::detail::step_environment_key::disable_direct_local_boundary) == nullptr) {
     meep_cuda::apply_nonalias_boundary_fp32(
         static_cast<const meep_cuda::boundary_operation_fp32 *>(
             plan->device_pointer),
@@ -13100,7 +13260,7 @@ bool resident_launch_boundary_plan(const void *owner,
     boundary_execution_plan_direct_local.fetch_add(1, std::memory_order_relaxed);
   }
   else if (plan->execution_graph &&
-           std::getenv("MEEP_GPU_DISABLE_BOUNDARY_GRAPH") == nullptr) {
+           gpu::detail::step_environment(gpu::detail::step_environment_key::disable_boundary_graph) == nullptr) {
     meep_cuda::launch_boundary_graph_fp32(plan->execution_graph);
     boundary_execution_plan_graph.fetch_add(1, std::memory_order_relaxed);
   }
@@ -13188,7 +13348,7 @@ void resident_apply_boundary_fp32(
   boundary_exchange_owner &plans = registry.owners[owner];
   auto found = plans.operation_plans.find(plan_token);
   if (found != plans.operation_plans.end() &&
-      std::getenv("MEEP_GPU_DISABLE_BOUNDARY_PLAN_CACHE") != nullptr) {
+      gpu::detail::step_environment(gpu::detail::step_environment_key::disable_boundary_plan_cache) != nullptr) {
     release_boundary_operation_plan(found->second);
     plans.operation_plans.erase(found);
     meep_cuda::select_device(buffer_cache->device_ordinal);
@@ -13380,9 +13540,9 @@ void resident_apply_boundary_fp32(
                                 device_operations.data(), operation_bytes);
       const bool direct_nonalias_enabled =
           created->nonalias_safe &&
-          std::getenv("MEEP_GPU_DISABLE_DIRECT_LOCAL_BOUNDARY") == nullptr;
+          gpu::detail::step_environment(gpu::detail::step_environment_key::disable_direct_local_boundary) == nullptr;
       const bool boundary_graph_enabled =
-          std::getenv("MEEP_GPU_DISABLE_BOUNDARY_GRAPH") == nullptr;
+          gpu::detail::step_environment(gpu::detail::step_environment_key::disable_boundary_graph) == nullptr;
       if (!created->all_sources_null && !direct_nonalias_enabled &&
           boundary_graph_enabled)
         created->execution_graph = meep_cuda::create_boundary_graph_fp32(
@@ -13412,7 +13572,7 @@ void resident_apply_boundary_fp32(
 
   meep_cuda::select_device(plan->device_ordinal);
   if (plan->all_sources_null &&
-      std::getenv("MEEP_GPU_DISABLE_DIRECT_BOUNDARY_ZERO") == nullptr) {
+      gpu::detail::step_environment(gpu::detail::step_environment_key::disable_direct_boundary_zero) == nullptr) {
     meep_cuda::zero_boundary_fp32(
         static_cast<const meep_cuda::boundary_operation_fp32 *>(
             plan->device_pointer),
@@ -13420,7 +13580,7 @@ void resident_apply_boundary_fp32(
     boundary_execution_plan_direct_zero.fetch_add(1, std::memory_order_relaxed);
   }
   else if (plan->nonalias_safe &&
-           std::getenv("MEEP_GPU_DISABLE_DIRECT_LOCAL_BOUNDARY") == nullptr) {
+           gpu::detail::step_environment(gpu::detail::step_environment_key::disable_direct_local_boundary) == nullptr) {
     meep_cuda::apply_nonalias_boundary_fp32(
         static_cast<const meep_cuda::boundary_operation_fp32 *>(
             plan->device_pointer),
@@ -13428,7 +13588,7 @@ void resident_apply_boundary_fp32(
     boundary_execution_plan_direct_local.fetch_add(1, std::memory_order_relaxed);
   }
   else if (plan->execution_graph &&
-           std::getenv("MEEP_GPU_DISABLE_BOUNDARY_GRAPH") == nullptr) {
+           gpu::detail::step_environment(gpu::detail::step_environment_key::disable_boundary_graph) == nullptr) {
     meep_cuda::launch_boundary_graph_fp32(plan->execution_graph);
     boundary_execution_plan_graph.fetch_add(1, std::memory_order_relaxed);
   }
@@ -14229,7 +14389,7 @@ void resident_update_dft_batch_fp32(
   };
 
   const bool sharing_disabled =
-      std::getenv("MEEP_GPU_DISABLE_DFT_PHASE_SHARING") != nullptr;
+      gpu::detail::step_environment(gpu::detail::step_environment_key::disable_dft_phase_sharing) != nullptr;
 
   // Each ordinary dft_chunk owns a disjoint accumulation array, so operations
   // with the same phase key may be grouped across fields_chunk resident

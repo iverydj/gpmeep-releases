@@ -14,12 +14,81 @@
 
 namespace meep {
 class fields;
+class fields_chunk;
 class dft_chunk;
 class h5file;
 namespace gpu {
 namespace detail {
 
+// Optimization controls are a process snapshot, read on first use. Tests that
+// override the environment in process explicitly refresh at quiescent points.
+enum class step_environment_key {
+  disable_batched_tiles,
+  disable_boundary_descriptor_fast_replay,
+  disable_boundary_eh_overlap,
+  disable_boundary_graph,
+  disable_boundary_phase_graph,
+  disable_boundary_plan_cache,
+  disable_boundary_plan_replay,
+  disable_boundary_span_cache,
+  disable_curl_phase_replay,
+  disable_dft_norm_reduction,
+  disable_dft_phase_sharing,
+  disable_direct_boundary_zero,
+  disable_direct_local_boundary,
+  disable_direct_remote_boundary,
+  disable_eager_mpi,
+  disable_halo_curl_overlap,
+  disable_multi_monitor_dft_batch,
+  disable_phase_batched_curl,
+  disable_phase_batched_source,
+  disable_phase_batched_update_eh,
+  disable_phase_material_mirror_reuse,
+  disable_receive_pingpong,
+  disable_resident_ldos,
+  disable_sparse_lorentzian_plan,
+  disable_structured_curl_graph,
+  disable_tile_coalescing,
+  disable_zero_state_lorentzian_elision,
+  enable_boundary_eh_overlap,
+  enable_curl_phase_replay,
+  enable_halo_curl_overlap,
+  enable_multi_monitor_dft_batch,
+  enable_phase_batched_curl,
+  enable_phase_batched_source,
+  enable_phase_batched_update_eh,
+  enable_sparse_lorentzian_plan,
+  enable_structured_curl_graph,
+  enable_zero_state_lorentzian_elision,
+  halo_curl_min_interior_points,
+  disable_resident_near2far,
+  debug_halo_curl_overlap,
+  debug_boundary_eh_overlap,
+  count
+};
+const char *step_environment(step_environment_key key);
+void refresh_step_environment_for_testing();
+
 struct resident_cache;
+struct boundary_array_span {
+  std::uintptr_t begin;
+  std::uintptr_t end;
+};
+
+// Owned by the resident cache, so teardown and address reuse cannot retain it.
+struct boundary_preparation {
+  bool valid = false;
+  std::size_t count = 0;
+  std::uint64_t generation = 0;
+  std::vector<const void *> identities;
+  std::vector<boundary_array_span> spans;
+};
+boundary_preparation &resident_boundary_preparation(resident_cache *cache);
+#if MEEP_HAVE_CUDA
+const std::vector<boundary_array_span> &prepare_boundary_arrays(
+    fields_chunk *chunk, resident_cache *cache);
+#endif
+void record_boundary_prepare_reuse() noexcept;
 struct boundary_exchange_buffer;
 struct boundary_phase_graph;
 
@@ -78,6 +147,9 @@ struct lorentzian_internal_state_view {
 lorentzian_internal_state_view
 lorentzian_internal_state_for_testing(void *internal_data, int component,
                                       int complex_part);
+
+lorentzian_internal_state_view gyrotropic_internal_state_for_testing(
+    void *internal_data, int component, int complex_part, int direction);
 
 struct backend_preflight_status {
   bool configuration_ok;
@@ -302,6 +374,10 @@ struct lorentzian_material_fp32 {
   float gamma_previous;
   float omega_dt_squared;
   float omega_dt_squared_denominator;
+  // Increment-state coefficients; previous-P updates use the four fields above.
+  float kappa = 0;
+  float cp = 0;
+  float ce = 0;
 };
 
 struct gyrotropic_material_fp32 {
@@ -317,6 +393,7 @@ struct gyrotropic_material_fp32 {
   float gamma_dt;
   float alpha_half;
   float drive_dt;
+  float kappa[9], cp[9], ce[9];
 };
 
 struct multilevel_population_channel_fp32 {
@@ -513,14 +590,12 @@ bool automatic_phase_batch_selected(std::size_t operation_count,
                                     std::size_t logical_block_count,
                                     std::size_t maximum_operation_block_count,
                                     int multiprocessor_count) noexcept;
-// Curl-specific policy: the total phase must fit within 24 logical blocks per
-// SM and no one operation may exceed 12 blocks per SM. Keeping this separate
-// prevents future E/H tuning from silently widening the qualified curl
-// topology or admitting a phase dominated by one large launch.
+// Curl-specific policy: at least three operations and at most 1100 logical
+// blocks per saved launch. The maximum argument checks topology consistency;
+// unlike E/H, a large interior operation does not independently reject curl.
 bool automatic_curl_phase_batch_selected(
     std::size_t operation_count, std::size_t logical_block_count,
-    std::size_t maximum_operation_block_count,
-    int multiprocessor_count) noexcept;
+    std::size_t maximum_operation_block_count) noexcept;
 
 // Collects independent Cartesian curl launches across rank-local chunks and
 // emits one phase-wide kernel. Unsupported dependent corrections flush the
@@ -949,7 +1024,8 @@ void resident_update_gyrotropic_fp32(
     const float *field2, std::size_t array_count,
     const index_space_fp32 &index_space, std::ptrdiff_t field_stride,
     std::ptrdiff_t stride1, std::ptrdiff_t stride2,
-    const gyrotropic_material_fp32 &material);
+    const gyrotropic_material_fp32 &material,
+    lorentzian_state_kind state_kind);
 
 void resident_update_multilevel_fp32(
     resident_cache *cache, float *population, float *population_scratch,
@@ -967,6 +1043,9 @@ void resident_update_multilevel_fp32(
 // are allocated and populated but before it is committed to the cache.
 void fail_next_multilevel_plan_commit_for_testing() noexcept;
 
+void resident_copy_subtract_fp32(
+    resident_cache *cache, float *destination, const float *source,
+    const std::vector<const float *> &poles, std::size_t count);
 void resident_copy_fp32(resident_cache *cache, float *destination,
                         const float *source, std::size_t count);
 void resident_subtract_fp32(resident_cache *cache, float *destination,

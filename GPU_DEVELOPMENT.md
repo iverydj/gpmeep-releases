@@ -795,8 +795,7 @@ is reused only after device/inode/mode/size/mtime/ctime validation; hashing
 uses one open file descriptor with before/after `fstat` and pathname checks.
 The profile and evidence contract are covered by the full `751/751` script
 tests and a successful current-package five-direction/component FD run
-(`58.933` s), but are not yet qualified against the next fresh receipt. The
-latest fixed-runner and CPU-baseline adversarial re-audits are complete.
+(`58.933` s), but are not yet qualified against the next fresh receipt.
 
 CPU/GPU speedup claims use a separate fixed parallel-CPU tuning contract, not
 the single-rank legacy correctness oracle. On the current 8-core/16-thread
@@ -822,8 +821,7 @@ intent-bound orphan records before the fixed schedule continues. Publication
 uses Linux `O_TMPFILE` plus `linkat(AT_EMPTY_PATH)` with no unsafe fallback;
 this requirement applies only to authoritative benchmark evidence tooling,
 not the gpmeep runtime package. The implementation passed focused `49/49` and
-full `168/168` tests, an actual `/scratch` capability probe, and a final
-end-to-end independent audit with zero Critical, High, or Medium defects.
+full `168/168` tests and a filesystem capability probe.
 Because these evidence-source changes invalidate the prior source-bound build
 receipt, a fresh build and final repeated sweep are still required before
 GPU/CPU publication from the new journaled contract.
@@ -838,16 +836,10 @@ activity on the CPU lane, top/rank-zero counter equality, and invariant
 aggregate counter signatures between samples that use the same MPI world size.
 The failed evidence remains under
 `benchmark-results/m8.7-cpu-parallel-20260804T115050Z/` and is not a performance
-publication. An independent adversarial audit replayed every preserved raw
-record and rejected 92 resealed counter/accounting/signature mutations; it
-reported zero Critical, High, or Medium findings.
+publication.
 
-Four subsequent checkpoint-hardening audit snapshots intentionally failed and
-are retained under
-`benchmark-results/m8.7-cpu-checkpoint-hardening-20260804/`; they exposed and
-closed shallow COMPLETE verification, realistic interruption recovery,
-path-alias, post-publication fallback, lock-inode, and JSON round-trip defects
-before the final PASS snapshot. The final runner/test SHA-256 values are
+Checkpoint hardening addressed interruption recovery, path aliases, fallback
+after publication, lock inodes and JSON round trips. The final runner/test SHA-256 values are
 `801cca93e92ab11b9bed43bbd469a0286a697d611956d91ef85d432d22ef15bc`
 and `d1f18f66309063f0cd1f764127241070a3f35687dcecdbf67b02f908fbe0b15a`.
 
@@ -1235,10 +1227,7 @@ release speed claim.
 M8.6 qualification rebuilt the isolated Python and MPI packages from one
 source snapshot, passed the single-GPU default/graph/staged boundary paths,
 passed both CPU-only precision suites (24 pass and one CUDA-only skip each),
-and passed all 22 MPI tests on two RTX 3090 Ti GPUs.  Independent adversarial
-audits found and closed duplicate finite-descriptor sizing, deferred-verdict
-reset/migration, nested-session, graph-availability, and transactional remote
-scatter defects.  The post-audit pre-documentation performance run measured
+and passed all 22 MPI tests on two RTX 3090 Ti GPUs. The performance run measured
 approximately 17.3 seconds on CPU and 6.7 seconds on strict CUDA: about 2.6x
 for the forward-plus-adjoint-plus-gradient evaluation timer and about 2.35x
 for fresh-process wall time.  All 1,681 gradient components passed.  The exact
@@ -1363,9 +1352,7 @@ MPI, runtime, and physical-device signature matched. Waitsome took
 position-balanced process-wall estimate was only `1.004099x` in Waitall's
 favor, its two position strata disagreed materially, and Waitall won only two
 of six pairs. It therefore failed every source-bound `1.02x` promotion gate;
-Waitsome remains the default. An independent artifact audit approved the
-complete evidence with C0/H0/M0 and only the documented lack of an external
-cryptographic signature as L1.
+Waitsome remains the default.
 
 `MEEP_GPU_DISABLE_EAGER_MPI` and
 `MEEP_GPU_DISABLE_RECEIVE_PINGPONG` force the old same-binary reference paths.
@@ -1563,13 +1550,9 @@ coalesced/reference median ratio was `1.000750`, and its 90% interval was
 pathological GPU scheduling regression; they are not an overall GPU-versus-
 CPU speedup claim.
 
-The post-evidence adversarial audit approved the milestone with C0/H0/M0/L2.
-Both low hardening findings were closed in the runner: impossible E/H counter
-pairs are rejected and cross-sample rank-to-UUID remapping is a hard failure.
-Replaying all 21 sealed JSON records through the strengthened validators kept
-the exact report values and decision and proved the fixed mapping from rank 0
-to UUID `a352234bb1f55d7c88d2b2d34e2af850` and rank 1 to UUID
-`cdd6d9212c7ae30732247d74c478a84f`.
+The runner rejects impossible E/H counter pairs and cross-sample GPU
+remapping. Replaying the 21 sealed records preserved the results and confirmed
+a fixed GPU assignment for each rank.
 
 ## M9.1/M9.2 direct Python-example oracle
 
@@ -1774,10 +1757,7 @@ accumulators, energy, and timestep agree under both CPU and strict CUDA.  The
 driver tests additionally reject measurement-only dispatch and missing run
 dispatch and cover restoration after normal exit, `SystemExit`, run failure,
 and metric failure. At the end of that batch, the regression passed 171/171
-Python-validation tests and 374/374 main evidence-tool tests. The original
-oracle implementation re-audit closed all code findings at C0/H0/L0; the
-expanded result-vector batch receives a separate adversarial audit before this
-milestone is sealed.  Authority remains deliberately
+Python-validation tests and 374/374 main evidence-tool tests. Authority remains
 pending until the broad M9 manifest stabilizes: a fresh isolated receipt and
 official CPU/strict-CUDA harness `report.json` plus `COMPLETE` are still
 required and older receipts must fail their source/install closure checks.
@@ -1786,7 +1766,7 @@ The third and fourth M9 batches continue that expansion without treating
 small forced-CUDA fixtures as speed gates. Batch 3 covers all four stochastic
 emitter branches, periodic-unit-cell versus explicit-supercell near-to-far,
 two-pole material dispersion, and both cylindrical and 2D perturbation-theory
-polarizations. Its 6,910 metrics and three adversarial audits are retained in
+polarizations. Its 6,910 metrics are retained in
 `artifacts/python-validation/m9-feature-expansion-b3-20260806/`.
 
 Batch 4 adds complete material-phasing epsilon and Ez/Dz grids plus a
@@ -2008,9 +1988,8 @@ no-argument example retains its dynamic DFT-decay behavior. All requested
 m=0..14 raw vectors remain in the comparison, while position totals reproduce
 the published loop's inclusive 1% radiation-flux stop. CPU and strict CUDA
 both select stop modes [6, 9, 11, 10] for the four radii; their integrated
-extraction efficiencies are 0.89122574 and 0.89122568. An adversarial audit
-rejected the earlier untruncated diagnostic efficiency of about 0.6798 because
-unsupported high-m source self-terms inflated its integrated source flux.
+extraction efficiencies are 0.89122574 and 0.89122568. The earlier diagnostic efficiency
+of about 0.6798 was rejected because unsupported high-m source self-terms inflated its integrated source flux.
 The largest final-three-mode tail ratio is 5.531e-5. Negligible high-m fields
 are excluded from H/E and direction tests with separately retained 0/1
 activity masks; all raw fields remain part of the CPU/CUDA comparison. The
@@ -2564,8 +2543,7 @@ and per-rank CPU agreement. These paths compile with CUDA 12.4, CUDA+MPI FP32,
 and CPU-only configurations. On two RTX 3090 Ti devices, the D2 lane passes in
 0.277512 s and the cylindrical lane passes in 0.76464 s, including forward,
 adjoint, CPU-oracle, and chunkless-rank coverage with no strict CUDA fallback.
-The final adversarial M22 audit reports no remaining Critical, High, or Medium
-finding. Performance acceptance remains pending the dedicated benchmark suite;
+Performance acceptance remains pending the dedicated benchmark suite;
 the qualification-lane elapsed times must not be reported as speedups.
 
 M23 closes the remaining Near2Far breadth item by supporting cylindrical
@@ -2602,8 +2580,7 @@ adjoint error was 1.20385e-06. The focused integrated regression passed in
 3.55662 s. A two-rank/two-GPU periodic-Z/Bloch contract passed in 0.785092 s
 with distinct physical GPUs, rank-local CUDA, a chunkless rank, and CPU
 agreement. The Python public API passed 7/7 tests on one GPU and 7/7 on each
-of two MPI ranks. The independent adversarial audit reports no remaining
-Critical, High, or Medium finding. These short qualification timings prove
+of two MPI ranks. These short qualification timings prove
 dispatch and correctness only; performance acceptance remains a separate
 production-scale benchmark milestone. The reproducible receipt is preserved
 under `artifacts/near2far/m23-cyl-cartesian-qualification-20260814`.

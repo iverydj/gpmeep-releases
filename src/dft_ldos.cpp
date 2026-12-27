@@ -112,7 +112,7 @@ void dft_ldos::update(fields &f) {
 
   const bool cuda_ldos_eligible =
       gpu::detail::cuda_active() && sizeof(realnum) == sizeof(float) &&
-      std::getenv("MEEP_GPU_DISABLE_RESIDENT_LDOS") == nullptr;
+      gpu::detail::step_environment(gpu::detail::step_environment_key::disable_resident_ldos) == nullptr;
   if (cuda_ldos_eligible) {
 #if MEEP_HAVE_CUDA
     std::vector<gpu::detail::resident_curl_session> sessions;

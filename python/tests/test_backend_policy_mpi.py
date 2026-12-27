@@ -1,9 +1,12 @@
+import functools
 import inspect
 import json
+import os
 import pathlib
 import shutil
 import tempfile
 import unittest
+import warnings
 from unittest import mock
 
 import meep as mp
@@ -40,6 +43,10 @@ def _rank_numpy_dispatcher_callback():
 
 class BackendPolicyMpiIntegrationTest(unittest.TestCase):
     def setUp(self):
+        # Existing exact-retry and reuse assertions cover explicit stopping mode.
+        mismatch_mode = mock.patch.dict(os.environ, {"MEEP_GPU_BACKEND_MISMATCH": "error"})
+        mismatch_mode.start()
+        self.addCleanup(mismatch_mode.stop)
         policy._reset_for_testing()
         mp.gpu.set_backend("cpu")
 
@@ -54,6 +61,58 @@ class BackendPolicyMpiIntegrationTest(unittest.TestCase):
             resolution=resolution,
         )
 
+    def test_wrapped_simulation_method_preserves_fingerprint_boundary(self):
+        simulation = self.simulation()
+        original = mp.Simulation.run
+
+        @functools.wraps(original)
+        def wrapped(self, *args, **kwargs):
+            return original(self, *args, **kwargs)
+
+        diagnostic = (
+            "trusted Meep class .* package dependency was modified .*method wrapper.*"
+            "Under MPI the guard cannot compare this workload across ranks; "
+            "remove the wrapper or modification for MPI runs, or run with one process"
+        )
+        with mock.patch.object(mp.Simulation, "run", wrapped):
+            if mp.count_processors() == 1:
+                matching = policy.guard_run(mp, simulation, 0.02, None)
+                self.assertFalse(matching["workload_fingerprint_evaluated"])
+                self.assertFalse(matching["workload_fingerprint_exact"])
+                self.assertEqual(matching["workload_fingerprint_non_exact_types"], [])
+                with mock.patch.object(policy, "_policy_decision", return_value=("cuda", "hardware_crossover", "high")):
+                    with mock.patch.dict(os.environ, {"MEEP_GPU_BACKEND_MISMATCH": "warn"}), warnings.catch_warnings(record=True):
+                        accepted = policy.guard_run(mp, simulation, 0.02, None)
+                        self.assertFalse(accepted["workload_fingerprint_evaluated"])
+                        self.assertEqual(accepted["acknowledgement_scope"], "environment")
+                    with self.assertRaisesRegex(policy.BackendRecommendationError, diagnostic):
+                        policy.guard_run(mp, simulation, 0.02, None)
+            else:
+                for mode in ("error", "warn"):
+                    with mock.patch.dict(os.environ, {"MEEP_GPU_BACKEND_MISMATCH": mode}):
+                        with self.assertRaisesRegex(policy.BackendRecommendationError, "exact workload preflight failed.*" + diagnostic):
+                            policy.guard_run(mp, simulation, 0.02, None)
+        self.assertIsNone(simulation.fields)
+
+    @unittest.skipUnless(mp.count_processors() > 1, "requires MPI peers")
+    def test_threshold_row_disagreement_precedes_initialization(self):
+        for key in ("extended_directions", "dispersive", "minimum_rank_local_cells"):
+            simulation = self.simulation()
+            with self.subTest(key=key), mock.patch.dict(policy.MINIMUM_RANK_LOCAL_CELLS):
+                if mp.my_rank() == 0:
+                    if key == "extended_directions":
+                        simulation.cell_size = mp.Vector3(1, 1, 1)
+                        simulation.dimensions = 3
+                    elif key == "dispersive":
+                        simulation.default_material = mp.Medium(E_susceptibilities=[
+                            mp.LorentzianSusceptibility(frequency=1)
+                        ])
+                    else:
+                        policy.MINIMUM_RANK_LOCAL_CELLS[2, False] += 1
+                with self.assertRaisesRegex(policy.BackendRecommendationError, key + " differs across MPI ranks"):
+                    policy.guard_run(mp, simulation, 0.02, None)
+                self.assertIsNone(simulation.fields)
+
     def test_collective_cpu_recommendation_precedes_initialization(self):
         simulation = self.simulation()
         self.assertIsNone(simulation.fields)
@@ -65,6 +124,39 @@ class BackendPolicyMpiIntegrationTest(unittest.TestCase):
         self.assertEqual(
             len(telemetry["mpi_gpu_topology"]), mp.count_processors()
         )
+
+    @unittest.skipUnless(mp.count_processors() > 1, "requires MPI peers")
+    def test_collective_default_warn_accepts_once_and_records_telemetry(self):
+        with mock.patch.dict(os.environ), mock.patch.object(
+            policy, "_policy_decision", return_value=("cuda", "hardware_crossover", "high")
+        ), warnings.catch_warnings(record=True) as emitted:
+            os.environ.pop("MEEP_GPU_BACKEND_MISMATCH", None)
+            warnings.simplefilter("always")
+            for until in (0.02, 0.04):
+                simulation = self.simulation()
+                accepted = policy.guard_run(mp, simulation, until, None)
+                self.assertEqual(accepted["selected_backend"], "cpu")
+                self.assertEqual(accepted["recommended_backend"], "cuda")
+                self.assertTrue(accepted["acknowledgement"])
+                self.assertTrue(accepted["workload_fingerprint_evaluated"])
+                self.assertEqual(accepted["acknowledgement_reason"], "MEEP_GPU_BACKEND_MISMATCH unset (default warn)")
+                self.assertIsNone(accepted["policy_environment"]["MEEP_GPU_BACKEND_MISMATCH"])
+                self.assertIsNone(simulation.fields)
+            self.assertEqual(len(emitted), 1)
+            self.assertIs(emitted[0].category, policy.BackendRecommendationWarning)
+            self.assertIsNone(policy.pending_recommendation())
+
+    @unittest.skipUnless(mp.count_processors() > 1, "requires MPI peers")
+    def test_collective_mismatch_mode_rank_disagreement_fails(self):
+        for peer_mode in ("warn", "error", "invalid"):
+            with self.subTest(peer_mode=peer_mode), mock.patch.dict(os.environ):
+                os.environ.pop("MEEP_GPU_BACKEND_MISMATCH", None)
+                if mp.my_rank() != 0:
+                    os.environ["MEEP_GPU_BACKEND_MISMATCH"] = peer_mode
+                simulation = self.simulation()
+                with self.assertRaisesRegex(policy.BackendRecommendationError, "MEEP_GPU_BACKEND_MISMATCH"):
+                    policy.guard_run(mp, simulation, 0.02, None)
+                self.assertIsNone(simulation.fields)
 
     @unittest.skipUnless(mp.count_processors() > 1, "fusion requires MPI peers")
     def test_fused_matching_nonce_records_are_exact_and_workload_is_fresh(self):
@@ -187,7 +279,8 @@ class BackendPolicyMpiIntegrationTest(unittest.TestCase):
             with self.assertRaisesRegex(
                 policy.BackendRecommendationError,
                 "distributed gpmeep exact workload preflight failed.*"
-                "package dependency was modified",
+                "package dependency was modified.*Under MPI the guard cannot "
+                "compare this workload across ranks",
             ):
                 policy.guard_run(mp, simulation, 0.02, None)
             self.assertIsNone(simulation.fields)
@@ -432,6 +525,7 @@ class BackendPolicyMpiIntegrationTest(unittest.TestCase):
             simulation.run(until=0.02)
         self.assertIsNone(simulation.fields)
 
+    @unittest.skipUnless(mp.count_processors() > 1, "requires MPI peers")
     def test_rank_local_indexed_source_count_is_valid_policy_input(self):
         simulation = self.simulation()
         if mp.my_rank() == 0:
@@ -454,7 +548,7 @@ class BackendPolicyMpiIntegrationTest(unittest.TestCase):
                 str(telemetry["source_count"])
             )
         )
-        self.assertEqual(source_counts, [0, 1])
+        self.assertEqual(source_counts, [0] * (mp.count_processors() - 1) + [1])
         self.assertIsNone(simulation.fields)
 
     @unittest.skipUnless(

@@ -116,7 +116,9 @@ class TestMaterialOpenMP(unittest.TestCase):
         self.assertTrue(np.array_equal(field_off, field_on))
         self.assertEqual(manifest_off, manifest_on)
         self.assertEqual(manifest_on["schema"], "gpmeep-material-arrays-v1")
-        self.assertEqual(manifest_on["realnum_bytes"], 4)
+        self.assertEqual(
+            manifest_on["realnum_bytes"], 4 if mp.is_single_precision() else 8
+        )
         self.assertTrue(
             any(
                 not array["null"] and array["sha256"]

@@ -227,6 +227,10 @@ def multilayer_stack() -> mpa.OptimizationProblem:
         objective_arguments=obj_args,
         design_regions=[matgrid_region],
         frequencies=frequencies,
+        # In single precision the ratio watched by stop_when_dft_decayed stays near 1e-9 for this
+        # problem, so the default 1e-11 is met only at a chance crossing and the run length varies
+        # several-fold between builds. 1e-8 is reached reliably; the gradient changes by 5e-5.
+        decay_by=1e-8 if mp.is_single_precision() else 1e-11,
     )
 
     return opt

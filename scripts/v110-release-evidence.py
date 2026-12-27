@@ -767,33 +767,33 @@ def create_final_audit(
         package, candidate_receipt
     )
     root = _evidence_root(evidence_root, "qualification evidence root")
-    findings_path = _direct_file(findings_input, "independent audit findings")
+    findings_path = _direct_file(findings_input, "external audit findings")
     decision_path = _direct_file(human_decision, "human release decision")
     findings_identity = _identity(findings_path)
     decision_identity = _identity(decision_path)
     _require(stat.S_IMODE(decision_path.stat().st_mode) == 0o600, "human release decision must be mode 0600")
-    inputs = _load(findings_path, "independent audit findings")
+    inputs = _load(findings_path, "external audit findings")
     decision_input = _load(decision_path, "human release decision")
     _require(
         set(inputs) == {"schema", "auditor", "source_commit", "package_sha256", "candidate_receipt_id", "findings", "input_id"}
         and inputs["schema"] == AUDIT_INPUT_SCHEMA,
-        "independent audit input schema differs",
+        "external audit input schema differs",
     )
     unsigned_input = dict(inputs)
     input_id = unsigned_input.pop("input_id")
-    _require(input_id == _canonical_sha256(unsigned_input), "independent audit input ID differs")
+    _require(input_id == _canonical_sha256(unsigned_input), "external audit input ID differs")
     _require(
         inputs["source_commit"] == candidate["source_commit"]
         and inputs["package_sha256"] == metadata["sha256"]
         and inputs["candidate_receipt_id"] == candidate["receipt_id"],
-        "independent audit exact identity differs",
+        "external audit exact identity differs",
     )
-    _require(isinstance(inputs["auditor"], str) and inputs["auditor"].strip(), "independent auditor is empty")
+    _require(isinstance(inputs["auditor"], str) and inputs["auditor"].strip(), "external auditor is empty")
     findings = inputs["findings"]
     _require(
         isinstance(findings, list)
         and [item.get("id") for item in findings] == list(final.FINAL_AUDIT_FINDINGS),
-        "independent audit finding census differs",
+        "external audit finding census differs",
     )
     normalized = []
     for item in findings:
@@ -802,7 +802,7 @@ def create_final_audit(
             and set(item) == {"id", "severity", "state", "evidence"}
             and item["severity"] in {"CRITICAL", "HIGH", "MEDIUM"}
             and item["state"] == "CLOSED",
-            "independent audit finding differs",
+            "external audit finding differs",
         )
         evidence = item["evidence"]
         _require(isinstance(evidence, dict) and set(evidence) == {"path", "sha256"}, "audit evidence reference differs")
@@ -862,7 +862,7 @@ def create_final_audit(
             candidate_payload=candidate_payload,
         )
     _write_new_json(output, value, root=root, label="independent final audit", verify=verify_terminal)
-    _require(_identity(findings_path) == findings_identity, "independent audit findings changed during creation")
+    _require(_identity(findings_path) == findings_identity, "external audit findings changed during creation")
     _require(_identity(decision_path) == decision_identity, "human release decision changed during creation")
     return value
 

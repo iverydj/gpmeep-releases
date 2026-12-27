@@ -1200,7 +1200,7 @@ def _validate_adjudication(
         != recomparison["metric_evidence"]["comparison_records_sha256"]
         or any(evidence_hashes.get(key) != value for key, value in expected_hashes.items())
     ):
-        raise EvidenceOnlyError("task-56 independent review differs")
+        raise EvidenceOnlyError("task-56 external review differs")
     alternative = schema_review.get(
         "narrow_derive_archive_override_alternative", {}
     )

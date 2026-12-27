@@ -3173,12 +3173,20 @@ def stop_when_dft_decayed(tol=1e-11,
 <div class="function_docstring" markdown="1">
 
 Return a `condition` function, suitable for passing to `Simulation.run` as the `until`
-or `until_after_sources` parameter, that checks the `Simulation`'s DFT objects every $t$
-timesteps, and stops the simulation once all the field components and frequencies of *every*
-DFT object have decayed by at least some tolerance `tol` (default is 1e-11). The time interval
-$t$ is determined automatically based on the frequency content in the DFT monitors.
+or `until_after_sources` parameter, that checks the aggregate norm of the `Simulation`'s
+accumulated DFT values at an automatically determined interval. At each check, the absolute
+difference between the current and previous norms is divided by the largest such difference
+seen so far. A single ratio at or below `tol` (default: 1e-11) satisfies the decay test.
+The interval depends on the monitor frequencies and DFT decimation factors.
 There are two optional parameters: a minimum run time `minimum_run_time` (default: 0) or a
 maximum run time `maximum_run_time` (no default).
+
+This is a difference of scalar norms, not the norm of the change in the DFT values. It does
+not separately test each component, frequency, or monitor. In single precision, rounding
+can produce fluctuations above a tight tolerance, with occasional crossings below it.
+A plateau in this scalar history alone cannot distinguish rounding from a slowly decaying
+or oscillating contribution, or establish convergence of an objective or its gradient.
+No precision-dependent tolerance floor or plateau termination is applied.
 
 </div>
 

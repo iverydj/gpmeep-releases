@@ -262,7 +262,7 @@ resolution consistency, and the absence of open blockers.
 - Retain numerical outputs, wall-clock phase timings, profiler/ablation IDs,
   topology, thermals, software/runtime identity, failures, and exclusion
   reasons.
-- Run an independent adversarial audit after every milestone, repair every
+- Run an adversarial audit after every milestone, repair every
   release-blocking finding, and re-audit that milestone.
 
 ## M0 source and environment attestation

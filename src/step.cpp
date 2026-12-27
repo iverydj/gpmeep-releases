@@ -161,18 +161,18 @@ bool boundary_eh_overlap_opted_in() noexcept {
   // not show a material, stable improvement.  Only the exact value "1"
   // opts in, and the legacy disable switch always wins on conflicts.
   const char *enabled =
-      std::getenv("MEEP_GPU_ENABLE_BOUNDARY_EH_OVERLAP");
+      gpu::detail::step_environment(gpu::detail::step_environment_key::enable_boundary_eh_overlap);
   return enabled && enabled[0] == '1' && enabled[1] == '\0' &&
-         std::getenv("MEEP_GPU_DISABLE_BOUNDARY_EH_OVERLAP") == nullptr;
+         gpu::detail::step_environment(gpu::detail::step_environment_key::disable_boundary_eh_overlap) == nullptr;
 }
 
 bool halo_curl_overlap_opted_in() noexcept {
   // Keep the new path strictly opt-in until paired correctness/performance
   // evidence meets its promotion gate. Any disable-variable presence wins.
   const char *enabled =
-      std::getenv("MEEP_GPU_ENABLE_HALO_CURL_OVERLAP");
+      gpu::detail::step_environment(gpu::detail::step_environment_key::enable_halo_curl_overlap);
   return enabled && enabled[0] == '1' && enabled[1] == '\0' &&
-         std::getenv("MEEP_GPU_DISABLE_HALO_CURL_OVERLAP") == nullptr;
+         gpu::detail::step_environment(gpu::detail::step_environment_key::disable_halo_curl_overlap) == nullptr;
 }
 
 #if MEEP_HAVE_CUDA
@@ -215,17 +215,67 @@ struct boundary_prepare_observation {
   }
 };
 
-struct boundary_array_span {
-  std::uintptr_t begin;
-  std::uintptr_t end;
-};
+using gpu::detail::boundary_array_span;
+using gpu::detail::prepare_boundary_arrays;
 
-static std::vector<boundary_array_span> prepare_boundary_arrays(
+// Compare identities without rebuilding/sorting the boundary-capable array list.
+// Internal array layout is fixed for the lifetime of susceptibility data.
+template <typename Visitor>
+static void visit_boundary_identities(fields_chunk *chunk, Visitor visit) {
+  visit(chunk->s);
+  FOR_COMPONENTS(c) for (int cmp = 0; cmp < 2; ++cmp) {
+    realnum *const arrays[] = {
+        chunk->f[c][cmp], chunk->f_u[c][cmp], chunk->f_w[c][cmp],
+        chunk->f_cond[c][cmp], chunk->f_bfast[c][cmp], chunk->f_minus_p[c][cmp],
+        chunk->f_w_prev[c][cmp], chunk->f_backup[c][cmp],
+        chunk->f_u_backup[c][cmp], chunk->f_w_backup[c][cmp],
+        chunk->f_cond_backup[c][cmp], chunk->f_bfast_backup[c][cmp]};
+    for (realnum *array : arrays) visit(array);
+  }
+  FOR_FIELD_TYPES(ft)
+    for (polarization_state *p = chunk->pol[ft]; p; p = p->next) {
+      visit(p);
+      visit(p->s);
+      visit(p->data);
+    }
+}
+
+const std::vector<boundary_array_span> &gpu::detail::prepare_boundary_arrays(
     fields_chunk *chunk, gpu::detail::resident_cache *cache) {
+  gpu::detail::boundary_preparation *snapshot;
+  try {
+    if (!chunk || !cache)
+      throw std::invalid_argument(
+          "Meep CUDA boundary chunk and cache must be non-null");
+    snapshot = &gpu::detail::resident_boundary_preparation(cache);
+  }
+  catch (...) {
+    // Rejected before preparation started; preserve request/failure counts.
+    gpu::detail::record_boundary_prepare(0, 0, false);
+    throw;
+  }
+  auto &prepared = *snapshot;
+  if (prepared.valid && prepared.count == chunk->gv.ntot() &&
+      gpu::detail::step_environment(
+          gpu::detail::step_environment_key::disable_boundary_span_cache) == nullptr) {
+    std::size_t index = 0;
+    bool matches = true;
+    visit_boundary_identities(chunk, [&](const void *identity) {
+      if (index >= prepared.identities.size() ||
+          prepared.identities[index] != identity) matches = false;
+      ++index;
+    });
+    if (matches && index == prepared.identities.size()) {
+      gpu::detail::record_boundary_prepare_reuse();
+      return prepared.spans;
+    }
+  }
   boundary_prepare_observation observation;
-  if (!chunk || !cache)
-    throw std::invalid_argument(
-        "Meep CUDA boundary chunk and cache must be non-null");
+  prepared.valid = false;
+  prepared.identities.clear();
+  visit_boundary_identities(chunk, [&](const void *identity) {
+    prepared.identities.push_back(identity);
+  });
   const size_t ntot = chunk->gv.ntot();
   std::vector<realnum *> arrays;
   auto add_array = [&arrays](realnum *base) {
@@ -300,8 +350,13 @@ static std::vector<boundary_array_span> prepare_boundary_arrays(
          const boundary_array_span &right) {
         return left.begin < right.begin;
       });
+  // Mirror creation during preparation may have advanced the generation.
+  (void)gpu::detail::resident_boundary_preparation(cache);
+  prepared.spans.swap(spans);
+  prepared.count = ntot;
+  prepared.valid = prepared.generation != 0;
   observation.succeeded = true;
-  return spans;
+  return prepared.spans;
 }
 
 static bool boundary_pointer_is_prepared(
@@ -816,6 +871,8 @@ void fields::step() {
   distributed_step_failure_guard distributed_failure_guard(
       count_processors() > 1);
 
+  // Catch inside the guard's lifetime so the diagnostic precedes its abort.
+  try {
   // No rank may query a throwing CUDA configuration before all ranks have
   // agreed on backend state and communication/device assignments.  Perform
   // both backend and feature validation before even restoring synchronized
@@ -866,7 +923,7 @@ void fields::step() {
   bool reuse_phasing_mirrors = false;
   if (gpu::detail::cuda_active() && is_phasing()) {
     const bool disabled =
-        std::getenv("MEEP_GPU_DISABLE_PHASE_MATERIAL_MIRROR_REUSE") != nullptr;
+        gpu::detail::step_environment(gpu::detail::step_environment_key::disable_phase_material_mirror_reuse) != nullptr;
     reuse_phasing_mirrors = !disabled && persistent_cuda_step &&
                             !changed_materials && count_processors() == 1;
     std::vector<std::vector<const void *> > coefficient_pointers;
@@ -1041,6 +1098,15 @@ void fields::step() {
        !std::isfinite(get_field(D_EnergyDensity, gv.center(), false))))
     meep::abort("simulation fields are NaN or Inf");
   distributed_failure_guard.dismiss();
+  }
+  catch (const std::exception &error) {
+    if (count_processors() > 1) {
+      fprintf(stderr, "meep: distributed time-step exception on MPI rank %d: %s\n",
+              my_rank(), error.what());
+      fflush(stderr);
+    }
+    throw;
+  }
 }
 
 void fields::phase_material() {
@@ -1277,7 +1343,7 @@ bool fields::step_boundaries_impl(field_type ft,
       // time step.
       if (count_processors() == 1) {
         local_boundary_observation observation;
-        if (std::getenv("MEEP_GPU_DISABLE_BOUNDARY_PLAN_REPLAY") != nullptr)
+        if (gpu::detail::step_environment(gpu::detail::step_environment_key::disable_boundary_plan_replay) != nullptr)
           observation.path = gpu::detail::local_boundary_path::disabled;
         else if (!gpu::detail::resident_boundary_plan_ready(this, zero_plan_token) ||
                  !gpu::detail::resident_boundary_plan_ready(this, copy_plan_token))
@@ -1366,7 +1432,7 @@ bool fields::step_boundaries_impl(field_type ft,
               !cached_topology->remote_receives.empty();
           const bool eager_cuda_aware =
               cuda_aware && has_remote_messages &&
-              std::getenv("MEEP_GPU_DISABLE_EAGER_MPI") == nullptr;
+              gpu::detail::step_environment(gpu::detail::step_environment_key::disable_eager_mpi) == nullptr;
           bool overlap_predicate_pass = false;
           size_t overlap_full_points = 0;
           size_t overlap_interior_points = 0;
@@ -1397,10 +1463,10 @@ bool fields::step_boundaries_impl(field_type ft,
                     cuda_whole_update_eh_overlap_eligible(
                         overlap_ft, &overlap_reason);
               if (!overlap_predicate_pass) {
-                if (std::getenv(
+                if (gpu::detail::step_environment(
                         curl_overlap_requested
-                            ? "MEEP_GPU_DEBUG_HALO_CURL_OVERLAP"
-                            : "MEEP_GPU_DEBUG_BOUNDARY_EH_OVERLAP"))
+                            ? gpu::detail::step_environment_key::debug_halo_curl_overlap
+                            : gpu::detail::step_environment_key::debug_boundary_eh_overlap))
                   std::fprintf(
                       stderr,
                       "gpmeep-%s-overlap-reject-v1:rank=%d,field=%s,reason=%s\n",
@@ -1417,7 +1483,7 @@ bool fields::step_boundaries_impl(field_type ft,
           }
           const bool pingpong_cuda_receive =
               cuda_aware &&
-              std::getenv("MEEP_GPU_DISABLE_RECEIVE_PINGPONG") == nullptr;
+              gpu::detail::step_environment(gpu::detail::step_environment_key::disable_receive_pingpong) == nullptr;
           std::shared_ptr<std::exception_ptr> exchange_error(
               new std::exception_ptr);
           std::vector<const void *> send_buffers;
@@ -2073,10 +2139,10 @@ bool fields::step_boundaries_impl(field_type ft,
           !remote_sends.empty() || !remote_receives.empty();
       const bool eager_cuda_aware =
           cuda_aware && has_remote_messages &&
-          std::getenv("MEEP_GPU_DISABLE_EAGER_MPI") == nullptr;
+          gpu::detail::step_environment(gpu::detail::step_environment_key::disable_eager_mpi) == nullptr;
       const bool pingpong_cuda_receive =
           cuda_aware &&
-          std::getenv("MEEP_GPU_DISABLE_RECEIVE_PINGPONG") == nullptr;
+          gpu::detail::step_environment(gpu::detail::step_environment_key::disable_receive_pingpong) == nullptr;
       if (pingpong_cuda_receive)
         for (remote_receive &receive : remote_receives)
           receive.secondary_buffer =

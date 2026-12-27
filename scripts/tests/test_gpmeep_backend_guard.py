@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import ast
 import copy
+import re
 import pathlib
 import sys
 import types
@@ -58,6 +60,13 @@ class FakeGpu:
             "reason_class": self.reason_class,
             "recommendation_confidence": "high",
             "rank_local_cells": [1000],
+            "extended_directions": 2,
+            "dispersive": False,
+            "minimum_rank_local_cells": 786432,
+            "policy_environment": {"MEEP_GPU_BACKEND_MISMATCH": "error"},
+            "acknowledgement_reused_by_class": False,
+            "workload_fingerprint_exact": False,
+            "workload_fingerprint_non_exact_types": [],
             "run_length": {
                 "kind": "until",
                 "numeric_duration": 10.0,
@@ -149,6 +158,31 @@ def fake_mp(gpu):
 
 
 class BackendGuardTests(unittest.TestCase):
+    def test_policy_schema_and_version_pins_match_guard_source(self):
+        # Keep this check runnable without an installed Meep. The Python policy
+        # suite also exercises actual warning/retry/reuse telemetry end to end.
+        root = SCRIPTS.parent
+        tree = ast.parse((root / "python/backend_policy.py").read_text())
+        constants = {
+            node.targets[0].id: ast.literal_eval(node.value)
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id in {"POLICY_VERSION", "PROFILER_OR_ABLATION_ID"}
+        }
+        self.assertEqual(guard.POLICY_VERSION, constants["POLICY_VERSION"])
+        self.assertEqual(guard.PROFILER_OR_ABLATION_ID, constants["PROFILER_OR_ABLATION_ID"])
+        function = next(node for node in tree.body
+                        if isinstance(node, ast.FunctionDef) and node.name == "guard_run")
+        telemetry = next(node.value for node in ast.walk(function)
+                         if isinstance(node, ast.AnnAssign)
+                         and isinstance(node.target, ast.Name) and node.target.id == "telemetry")
+        self.assertEqual(guard._TELEMETRY_KEYS, {ast.literal_eval(key) for key in telemetry.keys})
+        for path in SCRIPTS.rglob("*.py"):
+            for version in re.findall(r"gpmeep-v110-explicit-backend-guard-v[0-9]+", path.read_text()):
+                with self.subTest(path=str(path.relative_to(root))):
+                    self.assertEqual(version, constants["POLICY_VERSION"])
+
     def test_acknowledgement_reason_utf8_bounds_are_fail_closed(self):
         for invalid in ("x" * 7, "x" * 513, "\ud800"):
             with self.subTest(repr=repr(invalid)), self.assertRaises(

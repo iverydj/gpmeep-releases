@@ -253,7 +253,7 @@ def write_synthetic_auxiliary_logs(
                 "qualification deliberately exercises CUDA"
             ),
             "recommendation_policy_version": (
-                "gpmeep-v110-explicit-backend-guard-v24"
+                "gpmeep-v110-explicit-backend-guard-v32"
             ),
             "workload_fingerprint": "b" * 64,
             "mpi_gpu_topology": topology,

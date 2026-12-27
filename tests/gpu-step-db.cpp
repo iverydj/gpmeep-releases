@@ -641,6 +641,7 @@ public:
       setenv(name, replacement, 1);
     else
       unsetenv(name);
+    meep::gpu::detail::refresh_step_environment_for_testing();
   }
 
   ~scoped_environment_override() {
@@ -648,6 +649,7 @@ public:
       setenv(name_.c_str(), value_.c_str(), 1);
     else
       unsetenv(name_.c_str());
+    meep::gpu::detail::refresh_step_environment_for_testing();
   }
 
   scoped_environment_override(const scoped_environment_override &) = delete;
@@ -808,7 +810,9 @@ run_result run_case(gpu::backend_mode mode, test_dimension which,
   gpu::reset_dispatch_statistics();
 
   const grid_volume gv = make_volume(which);
-  structure s(gv, vacuum, no_pml(), identity(), 2);
+  // Every rank must own curl work, even when ranks share CUDA devices.
+  structure s(gv, vacuum, no_pml(), identity(),
+              std::max(2, count_processors()));
   fields f(&s, 0.0, 0.0, true, which == two_dimensional_case ? 64 : 0);
   f.use_real_fields();
 
@@ -1001,7 +1005,7 @@ run_result run_multilevel_case(gpu::backend_mode mode,
                 ? vol2d(2.4, 2.0, 12.0)
                 : vol3d(1.2, 1.0, 0.8, 8.0);
   structure s(gv, vacuum, pml(which == one_dimensional_case ? 0.25 : 0.3),
-              identity(), 2);
+              identity(), std::max(2, count_processors()));
   const realnum gamma_matrix[] = {
       0.030f, 0.000f, 0.000f,
       -0.030f, 0.020f, 0.000f,
@@ -1411,8 +1415,11 @@ run_result run_cylindrical_case(gpu::backend_mode mode, int azimuthal_m,
   gpu::set_backend(mode);
   gpu::reset_dispatch_statistics();
   const grid_volume gv = volcyl(1.6, 1.4, 10.0);
+  // Graph eligibility scans local chunks. A chunkless rank has no known
+  // cylindrical phase to bypass, so give every rank cylindrical curl work.
   structure s(
-      gv, vacuum, use_pml ? pml(0.25) : no_pml(), identity(), 2, 0.4);
+      gv, vacuum, use_pml ? pml(0.25) : no_pml(), identity(),
+      std::max(2, count_processors()), 0.4);
   if (dispersive) {
     s.add_susceptibility(
         vacuum, E_stuff, lorentzian_susceptibility(0.43, 0.07));
@@ -2337,7 +2344,206 @@ void require_noisy_lorentzian_drude_state_contract(bool drude) {
           "state");
 }
 
+// Exercise the production allocation/copy/update contract, including a
+// CUDA-to-CPU handoff of all three auxiliary components.
+void require_gyrotropic_state_contract(gpu::backend_mode mode) {
+#if MEEP_SINGLE
+  const gyrotropy_model models[] = {GYROTROPIC_DRUDE, GYROTROPIC_LORENTZIAN,
+                                    GYROTROPIC_LORENTZIAN, GYROTROPIC_SATURATED,
+                                    GYROTROPIC_DRUDE};
+  const double resolutions[] = {1000, 1000, 8, 8, 1000};
+  for (int test = 0; test < 5; ++test) {
+    gpu::set_backend(gpu::backend_mode::cpu);
+    const double a = resolutions[test];
+    const grid_volume gv = vol3d(2/a, 2/a, 2/a, a);
+    structure s(gv, vacuum, no_pml());
+    s.add_susceptibility(vacuum, E_stuff,
+        gyrotropic_susceptibility(vec(0, 0, 0.05), 1, 0.0427474,
+                                  0, models[test]));
+    fields f(&s);
+    f.use_real_fields();
+    f.require_component(Ex);
+    update_owned_polarizations(f, E_stuff);
+    const auto expected_kind = (test < 2 || test == 4)
+        ? gpu::detail::lorentzian_state_kind::increment
+        : gpu::detail::lorentzian_state_kind::previous;
+    for (int chunk_index = 0; chunk_index < f.num_chunks; ++chunk_index) {
+      fields_chunk *chunk = f.chunks[chunk_index];
+      if (!chunk->is_mine()) continue;
+      for (polarization_state *pol = chunk->pol[E_stuff]; pol; pol = pol->next) {
+        for (int direction = 0; direction < 3; ++direction) {
+          auto state = gpu::detail::gyrotropic_internal_state_for_testing(
+              pol->data, Ex, 0, direction);
+          require(state.kind == expected_kind,
+                  "gyrotropic auxiliary-state selection mismatch");
+          realnum *p = static_cast<realnum *>(state.polarization);
+          realnum *aux = static_cast<realnum *>(state.auxiliary);
+          PLOOP_OVER_VOL_OWNED(chunk->gv, Ex, i) {
+            p[i] = realnum(0.75);
+            aux[i] = test == 0 ? 0 : realnum(0.001 * (direction + 1));
+          }
+        }
+        void *copy = pol->s->copy_internal_data(pol->data);
+        for (int direction = 0; direction < 3; ++direction) {
+          auto original = gpu::detail::gyrotropic_internal_state_for_testing(
+              pol->data, Ex, 0, direction);
+          auto copied = gpu::detail::gyrotropic_internal_state_for_testing(
+              copy, Ex, 0, direction);
+          require(copied.kind == original.kind &&
+                      copied.polarization != original.polarization &&
+                      copied.auxiliary != original.auxiliary &&
+                      std::memcmp(copied.polarization, original.polarization,
+                                  original.point_count * sizeof(realnum)) == 0 &&
+                      std::memcmp(copied.auxiliary, original.auxiliary,
+                                  original.point_count * sizeof(realnum)) == 0,
+                  "gyrotropic copy lost state kind or auxiliary data");
+        }
+        if (test == 1) {
+          bool rejected = false;
+          try {
+            pol->s->update_P(chunk->f, chunk->f_w_prev, realnum(0.5),
+                              chunk->gv, copy);
+          }
+          catch (const std::runtime_error &) { rejected = true; }
+          require(rejected, "gyrotropic update accepted a mismatched state kind");
+        }
+        pol->s->delete_internal_data(copy);
+      }
+    }
+    fields oracle(f);
+    for (int step = 0; step < 65; ++step)
+      update_owned_polarizations(oracle, E_stuff);
+    gpu::set_backend(mode);
+    gpu::reset_dispatch_statistics();
+    for (int step = 0; step < 64; ++step)
+      update_owned_polarizations(f, E_stuff);
+    const auto stats = gpu::get_polarization_statistics();
+    require(mode == gpu::backend_mode::cuda
+                ? stats.cuda_update_calls > 0 && stats.cpu_update_calls == 0
+                : stats.cpu_update_calls > 0 && stats.cuda_update_calls == 0,
+            "gyrotropic state contract used wrong backend");
+    // Switching backend must download auxiliary arrays as well as P.
+    gpu::set_backend(gpu::backend_mode::cpu);
+    update_owned_polarizations(f, E_stuff);
+    for (int chunk_index = 0; chunk_index < f.num_chunks; ++chunk_index) {
+      fields_chunk *chunk = f.chunks[chunk_index];
+      if (!chunk->is_mine()) continue;
+      polarization_state *reference = oracle.chunks[chunk_index]->pol[E_stuff];
+      for (polarization_state *pol = chunk->pol[E_stuff]; pol;
+           pol = pol->next, reference = reference->next)
+        for (int direction = 0; direction < 3; ++direction) {
+          auto state = gpu::detail::gyrotropic_internal_state_for_testing(
+              pol->data, Ex, 0, direction);
+          auto expected = gpu::detail::gyrotropic_internal_state_for_testing(
+              reference->data, Ex, 0, direction);
+          const realnum *expected_p = static_cast<realnum *>(expected.polarization);
+          const realnum *expected_aux = static_cast<realnum *>(expected.auxiliary);
+          realnum *p = static_cast<realnum *>(state.polarization);
+          realnum *aux = static_cast<realnum *>(state.auxiliary);
+          PLOOP_OVER_VOL_OWNED(chunk->gv, Ex, i) {
+            if (test == 0)
+              require(p[i] == realnum(0.75) && aux[i] == 0,
+                      "gyrotropic Drude neutral state changed");
+            require(std::abs(p[i] - expected_p[i]) <= 3e-6 + 3e-4 * std::abs(expected_p[i]) &&
+                        std::abs(aux[i] - expected_aux[i]) <=
+                            3e-6 + 3e-4 * std::abs(expected_aux[i]),
+                    "gyrotropic auxiliary state lost during backend handoff");
+          }
+        }
+    }
+  }
+#else
+  (void)mode;
+#endif
+}
+
+double fine_gyrotropic_slab_sigma(const vec &p) {
+  return p.z() >= 0 && p.z() <= 0.5 ? 40.3 : 0;
+}
+
+run_result run_fine_gyrotropic_drude_slab(gpu::backend_mode mode) {
+  gpu::set_backend(mode);
+  gpu::reset_dispatch_statistics();
+  grid_volume gv = vol3d(0.002, 0.002, 2.0, 1000);
+  gv.center_origin();
+  structure s(gv, vacuum, pml(0.5, Z));
+  s.add_susceptibility(fine_gyrotropic_slab_sigma, E_stuff,
+      gyrotropic_susceptibility(vec(0, 0, 0.05), 1, 0.0427474,
+                                0, GYROTROPIC_DRUDE));
+  fields f(&s);
+  f.use_bloch(vec(0, 0, 0));
+  f.use_real_fields();
+  gaussian_src_time source(1.58, 2.0);
+  f.add_volume_source(Ex, source,
+      volume(vec(-0.001, -0.001, -0.3), vec(0.001, 0.001, -0.3)));
+  run_result result;
+  double peak = 0, tail = 0;
+  const auto start = std::chrono::steady_clock::now();
+  const int steps = static_cast<int>(std::ceil(120.0 / f.dt));
+  const int sample_interval = static_cast<int>(std::round(0.5 / f.dt));
+  // Resolve the pulse peak: half-unit samples can alias its oscillations
+  // and substantially underestimate the normalization for the decay gate.
+  const int pulse_interval = static_cast<int>(std::round(0.01 / f.dt));
+  for (int step = 1; step <= steps; ++step) {
+    f.step();
+    if (step % (f.time() < 10 ? pulse_interval : sample_interval)) continue;
+    for (component c : {Ex, Ey}) {
+      const std::complex<double> value = f.get_field(c, vec(0, 0, 0.05));
+      require(std::isfinite(std::abs(value)), "gyrotropic slab field is nonfinite");
+      result.samples.push_back(value);
+      peak = std::max(peak, std::abs(value));
+      if (f.time() >= 100) tail = std::max(tail, std::abs(value));
+    }
+  }
+  const double seconds = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - start).count();
+  if (am_master())
+    std::cout << "gyrotropic Drude slab backend="
+              << (mode == gpu::backend_mode::cpu ? "CPU" : "CUDA")
+              << " peak=" << peak << " tail=" << tail
+              << " tail/peak=" << tail/peak << " seconds=" << seconds << '\n';
+  require(peak > 0 && tail < 1e-5 * peak,
+          "fine-grid gyrotropic Drude slab did not decay after pulse");
+  const auto stats = gpu::get_polarization_statistics();
+  require(mode == gpu::backend_mode::cuda
+              ? stats.cuda_update_calls > 0 && stats.cpu_update_calls == 0
+              : stats.cpu_update_calls > 0 && stats.cuda_update_calls == 0,
+          "gyrotropic slab used wrong backend");
+  return result;
+}
+
+void require_gyrotropic_contract(bool cuda_available) {
+#if MEEP_SINGLE
+  require_gyrotropic_state_contract(gpu::backend_mode::cpu);
+  const run_result cpu = run_fine_gyrotropic_drude_slab(gpu::backend_mode::cpu);
+  if (cuda_available) {
+    require_gyrotropic_state_contract(gpu::backend_mode::cuda);
+    const run_result cuda = run_fine_gyrotropic_drude_slab(gpu::backend_mode::cuda);
+    // Over this long run the CPU and CUDA paths are compared against the pulse
+    // peak, not sample by sample: the per-sample rule of compare_results is
+    // calibrated for runs of a few tens of steps. Measured on build 52b53c2c
+    // (before the increment state) over the first 10 time units of comparable
+    // slabs: 4.8e-5 of the peak for a standard Drude slab at this time step,
+    // 1.4e-4 for a gyrotropic Drude slab at twice the time step.
+    require(cpu.samples.size() == cuda.samples.size(),
+            "gyrotropic slab sample count mismatch");
+    double peak = 0, difference = 0;
+    for (std::size_t i = 0; i < cpu.samples.size(); ++i) {
+      peak = std::max(peak, std::abs(cpu.samples[i]));
+      difference = std::max(difference, std::abs(cpu.samples[i] - cuda.samples[i]));
+    }
+    std::cout << "gyrotropic Drude slab CPU/CUDA max difference / peak="
+              << difference / peak << std::endl;
+    require(difference < 5e-4 * peak,
+            "fine-grid gyrotropic Drude slab differs between CPU and CUDA");
+  }
+#else
+  (void)cuda_available;
+#endif
+}
+
 void require_integrated_ade_state_contract(bool cuda_available) {
+  require_gyrotropic_contract(cuda_available);
 #if MEEP_SINGLE
   // This catches the original FP32 failure mode through the production
   // fields/susceptibility path. One million zero-drive updates must retain
@@ -2416,7 +2622,8 @@ void require_sparse_lorentzian_production_contract(
   space.coefficient_start = -1;
   space.coefficient2_start = -1;
   const gpu::detail::lorentzian_material_fp32 material = {
-      sigma.data(), nullptr, nullptr, 0.91f, 0.87f, 0.12f, 0.12f};
+      sigma.data(), nullptr, nullptr, 0.91f, 0.87f, 0.12f, 0.12f,
+      0.2083f, 0.1092f, 0.1092f};
 
   const auto run = [&](const void *owner, std::vector<realnum> &p,
                        std::vector<realnum> &aux, bool enabled) {
@@ -3759,6 +3966,9 @@ void require_sparse_lorentzian_quiescence_failure_contract() {
         boundary_destination.size());
     scoped_environment_override enable_span_cache(
         "MEEP_GPU_DISABLE_BOUNDARY_SPAN_CACHE", nullptr);
+    gpu::detail::resident_boundary_preparation(session.cache()).valid = true;
+    require(!gpu::detail::resident_boundary_preparation(session.cache()).valid,
+            "generation zero reused a complete boundary preparation");
     const auto span_before = gpu::get_boundary_execution_statistics();
     gpu::detail::resident_ensure_span_fp32(session.cache(), boundary_source.data(), 1);
     gpu::detail::resident_ensure_span_fp32(session.cache(), boundary_source.data(), 1);
@@ -4106,8 +4316,8 @@ void require_sparse_lorentzian_reset_reclaim_failure_contract() {
 }
 
 void require_mixed_dispersive_multi_gpu_contract() {
-  require(count_processors() == 2,
-          "mixed dispersive multi-GPU regression requires two MPI ranks");
+  require(count_processors() > 1,
+          "mixed dispersive multi-GPU regression requires multiple MPI ranks");
   const run_result cpu =
       run_material_case(gpu::backend_mode::cpu, false);
   const run_result cuda =
@@ -5952,6 +6162,7 @@ void require_phase_batched_launch_equivalence() {
       graph_cylindrical_cpu, graph_cylindrical_cuda, two_dimensional_case);
   require(
       graph_cylindrical_cuda.statistics.cuda_curl_calls > 0 &&
+          graph_cylindrical_cuda.every_rank_cuda_curl &&
           graph_cylindrical_statistics.collection_checks == 0 &&
           graph_cylindrical_statistics.collection_launches == 0 &&
           graph_cylindrical_statistics.unsupported_fallbacks == 0 &&
@@ -8476,7 +8687,9 @@ void require_direct_dft_update_sync_and_phase_key_mutation() {
       "MEEP_GPU_DISABLE_MULTI_MONITOR_DFT_BATCH", nullptr);
   gpu::set_backend(gpu::backend_mode::cuda);
   const grid_volume gv = vol2d(2.0, 1.8, 14.0);
-  structure s(gv, vacuum, no_pml(), identity(), 4);
+  // The cross-cache contract needs at least two chunks on every MPI rank.
+  structure s(gv, vacuum, no_pml(), identity(),
+              std::max(4, 2 * count_processors()));
   fields f(&s, 0.0, 0.0, true, 64, 64);
   f.use_real_fields();
   gaussian_src_time source(0.29, 0.10);
@@ -8620,7 +8833,9 @@ dft_phase_sharing_result run_dft_phase_sharing_case(
       batch_control == dft_monitor_batch_control::disabled ? "1" : nullptr);
   gpu::set_backend(mode);
   const grid_volume gv = vol2d(2.0, 1.8, 14.0);
-  structure s(gv, vacuum, no_pml(), identity(), 4);
+  // Phase sharing must span multiple resident caches on every MPI rank.
+  const int num_chunks = std::max(4, 2 * count_processors());
+  structure s(gv, vacuum, no_pml(), identity(), num_chunks);
   fields f(&s, 0.0, 0.0, true, 64, 64);
   if (complex_fields)
     f.use_bloch(vec(0.07, -0.03));
@@ -8643,8 +8858,11 @@ dft_phase_sharing_result run_dft_phase_sharing_case(
       components, 1, monitor_region, 0.18, 0.42, 5, true, 1);
   dft_fields fourth = f.add_dft_fields(
       components, 1, monitor_region, 0.18, 0.42, 5, true, 1);
+  // Finer chunk divisions can put persistent centered averaging neighbors
+  // outside the field array (also in upstream Meep). Use the Yee grid there;
+  // persistence, decimation and phase keys do not depend on centering.
   dft_fields fifth = f.add_dft_fields(
-      components, 1, monitor_region, 0.18, 0.42, 5, true, 2, true);
+      components, 1, monitor_region, 0.18, 0.42, 5, num_chunks <= 4, 2, true);
   dft_fields magnetic = f.add_dft_fields(
       magnetic_components, 1, monitor_region, 0.18, 0.42, 5, true, 1);
   dft_fields alternate_frequencies = f.add_dft_fields(
@@ -14571,6 +14789,180 @@ void require_finite_check_plan_lifecycle() {
 #endif
 }
 
+void require_ordered_polarization_subtraction() {
+#if MEEP_SINGLE
+  gpu::set_backend(gpu::backend_mode::cuda);
+  int owner = 0;
+  const float samples[] = {0.0f, -0.0f, 1.0f, -1.0f, 16777216.0f,
+                           0x1p-149f, -0x1p-149f, 0x1p-126f};
+  std::vector<float> source(samples, samples + 8);
+  std::vector<float> fused(8), separate(8);
+  std::vector<std::vector<float> > storage(65, std::vector<float>(8));
+  for (std::size_t pole = 0; pole < storage.size(); ++pole)
+    for (std::size_t i = 0; i < source.size(); ++i)
+      storage[pole][i] = samples[(i + pole + 1) % 8];
+  for (std::size_t pole_count : {0u, 1u, 6u, 32u, 33u, 65u}) {
+    std::vector<const float *> poles;
+    for (std::size_t pole = 0; pole < pole_count; ++pole)
+      poles.push_back(storage[pole].data());
+    {
+      gpu::detail::resident_curl_session session(&owner, true);
+      gpu::detail::resident_copy_fp32(
+          session.cache(), separate.data(), source.data(), source.size());
+      for (const float *pole : poles)
+        gpu::detail::resident_subtract_fp32(
+            session.cache(), separate.data(), pole, source.size());
+      gpu::detail::resident_copy_subtract_fp32(
+          session.cache(), fused.data(), source.data(), poles, source.size());
+      session.finish(true);
+    }
+    require(std::memcmp(fused.data(), separate.data(), source.size() * sizeof(float)) == 0,
+            "fused D-minus-P differs from sequential CUDA subtraction");
+  }
+  gpu::detail::destroy_resident_cache_for_owner(&owner);
+#endif
+}
+
+void require_boundary_preparation_array_identities() {
+#if MEEP_HAVE_CUDA && MEEP_SINGLE
+  scoped_environment_override enable_cache(
+      "MEEP_GPU_DISABLE_BOUNDARY_SPAN_CACHE", nullptr);
+  gpu::set_backend(gpu::backend_mode::cuda);
+  structure s(vol2d(1.0, 1.0, 8), vacuum);
+  s.add_susceptibility(
+      vacuum, E_stuff, lorentzian_susceptibility(0.31, 0.05));
+  fields field(&s);
+  field.require_component(Ez);
+  for (int i = 0; i < field.num_chunks; ++i) {
+    fields_chunk *chunk = field.chunks[i];
+    if (!chunk->is_mine()) continue;
+    gpu::detail::resident_curl_session session(chunk, true);
+    (void)gpu::detail::prepare_boundary_arrays(chunk, session.cache());
+    const auto before = gpu::get_boundary_execution_statistics();
+    for (int repeat = 0; repeat < 3; ++repeat)
+      (void)gpu::detail::prepare_boundary_arrays(chunk, session.cache());
+    const auto after = gpu::get_boundary_execution_statistics();
+    require(after.prepare_reuses == before.prepare_reuses + 3 &&
+                after.prepare_calls == before.prepare_calls + 3 &&
+                after.prepared_arrays == before.prepared_arrays &&
+                after.prepare_host_nanoseconds == before.prepare_host_nanoseconds,
+            "complete preparation reuse performed work or timing");
+    polarization_state *pole = chunk->pol[E_stuff];
+    require(pole && !pole->data, "test requires lazy polarization state");
+    pole->data = pole->s->new_internal_data(chunk->f, chunk->gv);
+    pole->s->init_internal_data(chunk->f, chunk->dt, chunk->gv, pole->data);
+    (void)gpu::detail::prepare_boundary_arrays(chunk, session.cache());
+    require(gpu::get_boundary_execution_statistics().prepare_reuses == after.prepare_reuses,
+            "lazy polarization allocation reused an incomplete boundary list");
+    // This allocation has not yet been registered with the resident cache:
+    // generation checks alone cannot discover it.
+    require(!chunk->f_backup[Ez][0], "test requires absent backup storage");
+    chunk->f_backup[Ez][0] = new realnum[chunk->gv.ntot()]();
+    (void)gpu::detail::prepare_boundary_arrays(chunk, session.cache());
+    require(gpu::get_boundary_execution_statistics().prepare_reuses == after.prepare_reuses,
+            "lazy host allocation reused an incomplete boundary list");
+    (void)gpu::detail::prepare_boundary_arrays(chunk, session.cache());
+    gpu::detail::discard_resident_mirror_for_owner(chunk, chunk->f_backup[Ez][0]);
+    delete[] chunk->f_backup[Ez][0];
+    chunk->f_backup[Ez][0] = nullptr;
+    const auto removed = gpu::get_boundary_execution_statistics();
+    (void)gpu::detail::prepare_boundary_arrays(chunk, session.cache());
+    require(gpu::get_boundary_execution_statistics().prepare_reuses == removed.prepare_reuses,
+            "freed host allocation retained a boundary span");
+    session.finish(false);
+  }
+#endif
+}
+
+void require_boundary_preparation_invalidation() {
+#if MEEP_SINGLE
+  gpu::set_backend(gpu::backend_mode::cuda);
+  int owner = 0;
+  std::vector<float> field(32, 1.0f), extra(32, 2.0f);
+  const auto mark_prepared = [](gpu::detail::resident_cache *cache) {
+    gpu::detail::resident_boundary_preparation(cache).valid = true;
+  };
+  const auto require_invalid = [](gpu::detail::resident_cache *cache) {
+    require(!gpu::detail::resident_boundary_preparation(cache).valid,
+            "boundary preparation survived resident invalidation");
+  };
+  {
+    gpu::detail::resident_curl_session session(&owner, true);
+    require_invalid(session.cache());
+    gpu::detail::resident_ensure_span_fp32(session.cache(), field.data(), field.size());
+    mark_prepared(session.cache());
+    gpu::detail::resident_ensure_span_fp32(session.cache(), field.data(), field.size());
+    require(gpu::detail::resident_boundary_preparation(session.cache()).valid,
+            "unchanged mirror invalidated boundary preparation");
+    gpu::detail::resident_ensure_span_fp32(session.cache(), extra.data(), extra.size());
+    require_invalid(session.cache());
+    mark_prepared(session.cache());
+    gpu::detail::resident_ensure_mirror_fp32(session.cache(), extra.data(), 16);
+    require_invalid(session.cache());
+    mark_prepared(session.cache());
+    session.finish(false);
+  }
+  // finish(false) preserves resident authority across steps.
+  {
+    gpu::detail::resident_curl_session session(&owner, true);
+    require(gpu::detail::resident_boundary_preparation(session.cache()).valid,
+            "device-authoritative phase invalidated boundary preparation");
+    session.finish(true);
+  }
+  {
+    gpu::detail::resident_curl_session session(&owner, true);
+    require_invalid(session.cache());
+    mark_prepared(session.cache());
+    session.finish(false);
+  }
+  gpu::set_backend(gpu::backend_mode::cpu);
+  gpu::set_backend(gpu::backend_mode::cuda);
+  {
+    gpu::detail::resident_curl_session session(&owner, true);
+    require_invalid(session.cache());
+    mark_prepared(session.cache());
+    session.finish(false);
+  }
+  gpu::detail::set_resident_epoch_for_testing(
+      &owner, std::numeric_limits<std::uint64_t>::max());
+  {
+    gpu::detail::resident_curl_session session(&owner, true);
+    require_invalid(session.cache());
+    mark_prepared(session.cache());
+    session.finish(false);
+  }
+  const void *writes[] = {field.data()};
+  gpu::detail::prepare_resident_host_writes_for_owner(&owner, writes, 1);
+  {
+    gpu::detail::resident_curl_session session(&owner, true);
+    require_invalid(session.cache());
+    mark_prepared(session.cache());
+    session.finish(false);
+  }
+  gpu::detail::discard_resident_source_profile_for_owner(&owner, nullptr, extra.data());
+  {
+    gpu::detail::resident_curl_session session(&owner, true);
+    require_invalid(session.cache());
+    mark_prepared(session.cache());
+    session.finish(false);
+  }
+  gpu::detail::reset_resident_cache_for_owner_reusing_allocations(&owner);
+  {
+    gpu::detail::resident_curl_session session(&owner, true);
+    require_invalid(session.cache());
+    mark_prepared(session.cache());
+    session.finish(false);
+  }
+  gpu::detail::destroy_resident_cache_for_owner(&owner);
+  {
+    gpu::detail::resident_curl_session session(&owner, true);
+    require_invalid(session.cache());
+    session.finish(false);
+  }
+  gpu::detail::destroy_resident_cache_for_owner(&owner);
+#endif
+}
+
 void require_prepared_span_cache_lifecycle() {
 #if MEEP_SINGLE
   scoped_environment_override enable_cache(
@@ -15697,11 +16089,15 @@ near2far_adjoint_result run_near2far_adjoint_case(
           far_points[0], far_point_list, 2, gradient.data(), 1.0e-3);
       require(repeated.size() == profiles.size(),
               "cached adjoint Near2Far changed source-profile count");
+      bool local_profiles_match = true;
       for (size_t chunk = 0; chunk < profiles.size(); ++chunk)
-        require(repeated[chunk].near_fd_comp == profiles[chunk].near_fd_comp &&
-                    repeated[chunk].idx_arr == profiles[chunk].idx_arr &&
-                    repeated[chunk].amp_arr == profiles[chunk].amp_arr,
-                "cached adjoint Near2Far changed an identical result");
+        local_profiles_match =
+            local_profiles_match &&
+            repeated[chunk].near_fd_comp == profiles[chunk].near_fd_comp &&
+            repeated[chunk].idx_arr == profiles[chunk].idx_arr &&
+            repeated[chunk].amp_arr == profiles[chunk].amp_arr;
+      require(local_profiles_match,
+              "cached adjoint Near2Far changed an identical result");
       const gpu::near2far_statistics repeated_statistics =
           gpu::get_near2far_statistics();
       result.repeated_host_to_device_bytes =
@@ -17606,10 +18002,42 @@ void require_near2far2d_public_api_equivalence() {
   near.remove();
 }
 
+// Split along a monitor's spanning axis so every rank retains source work.
+// The default longest-axis recursion can eventually split normal to a plane
+// monitor, leaving some ranks without the local CUDA work asserted below.
+std::unique_ptr<binary_partition> make_monitor_slab_partition(
+    const grid_volume &gv, direction axis, int first_rank, int ranks) {
+  require(ranks > 0 && ranks <= gv.num_direction(axis),
+          "monitor slab fixture has too few grid points for its MPI ranks");
+  if (ranks == 1)
+    return std::unique_ptr<binary_partition>(new binary_partition(first_rank));
+  const int left_ranks = ranks / 2;
+  const int split_point = static_cast<int>(
+      static_cast<std::size_t>(gv.num_direction(axis)) * left_ranks / ranks);
+  const volume bounds = gv.surroundings();
+  const double split_position =
+      bounds.in_direction_min(axis) +
+      bounds.in_direction(axis) * split_point / gv.num_direction(axis);
+  return std::unique_ptr<binary_partition>(new binary_partition(
+      split_plane{axis, split_position},
+      make_monitor_slab_partition(
+          gv.split_at_fraction(false, split_point, axis), axis,
+          first_rank, left_ranks),
+      make_monitor_slab_partition(
+          gv.split_at_fraction(true, split_point, axis), axis,
+          first_rank + left_ranks, ranks - left_ranks)));
+}
+
 void require_near2far2d_public_periodic_constructor() {
   gpu::set_backend(gpu::backend_mode::cuda);
   const grid_volume gv = vol2d(2.0, 1.8, 8.0);
-  structure s(gv, vacuum, no_pml());
+  // Preserve the qualified one/two-rank layout; further splits must stay
+  // along X to intersect the full-width horizontal monitor on every rank.
+  const auto partition = count_processors() > 2
+      ? make_monitor_slab_partition(gv, X, 0, count_processors())
+      : nullptr;
+  structure s(gv, vacuum, no_pml(), identity(), 0, 0.5, false,
+              DEFAULT_SUBPIXEL_TOL, DEFAULT_SUBPIXEL_MAXEVAL, partition.get());
   fields f(&s, 0.0, 0.0, true, 64, 64);
   const vec center = gv.center();
   constexpr double bloch_x = 0.11;
@@ -17678,7 +18106,7 @@ void require_near2far2d_public_periodic_constructor() {
   near.remove();
 }
 
-void require_near2far_adjoint_two_gpu_local_contract(
+void require_near2far_adjoint_local_contract(
     dft_near2far &near, const std::vector<vec> &targets,
     std::size_t local_chunk_count, std::size_t local_source_points,
     std::size_t periodic_copy_count, const std::string &label);
@@ -17691,7 +18119,8 @@ void require_near2far_cylindrical_public_api_equivalence() {
     gpu::reset_dispatch_statistics();
     grid_volume gv = volcyl(1.5, 1.4, 9.0);
     gv.center_origin();
-    structure s(gv, vacuum, no_pml(), identity(), 2);
+    structure s(gv, vacuum, no_pml(), identity(),
+                std::max(2, count_processors()));
     fields f(&s, static_cast<double>(mode), 0.0, true, 64, 64);
     f.use_bloch(0.0);
     gaussian_src_time source(0.31, 0.12);
@@ -17919,7 +18348,7 @@ void require_near2far_cylindrical_public_api_equivalence() {
 
     const std::vector<vec> cartesian_adjoint_targets = {
         vec(-2.2, 1.7, -0.13), vec(2.4, -1.1, 0.29)};
-    require_near2far_adjoint_two_gpu_local_contract(
+    require_near2far_adjoint_local_contract(
         near, cartesian_adjoint_targets, chunk_count, source_points, 1,
         "cylindrical monitor Cartesian adjoint m=" +
             std::to_string(mode));
@@ -18067,7 +18496,7 @@ void require_near2far_cylindrical_public_api_equivalence() {
 #endif
 }
 
-void require_near2far_adjoint_two_gpu_local_contract(
+void require_near2far_adjoint_local_contract(
     dft_near2far &near, const std::vector<vec> &targets,
     std::size_t local_chunk_count, std::size_t local_source_points,
     std::size_t periodic_copy_count, const std::string &label) {
@@ -18169,8 +18598,8 @@ void require_near2far_adjoint_two_gpu_local_contract(
   trace_stage("after-pass-allreduce");
   if (!global_pass)
     throw std::runtime_error(
-        label + " did not execute rank-local adjoint CUDA VJP on both "
-                "GPUs with CPU agreement: nrmse=" +
+        label + " did not execute rank-local adjoint CUDA VJP on every "
+                "rank with CPU agreement: nrmse=" +
         std::to_string(nrmse) + " maximum_error=" +
         std::to_string(error_maximum));
 }
@@ -18318,7 +18747,7 @@ void require_near2far2d_two_gpu_mpi_contract() {
   require_near2far_complex_agreement(
       cpu_fields, cuda_fields,
       "2D two-GPU periodic/Bloch Near2Far CPU oracle");
-  require_near2far_adjoint_two_gpu_local_contract(
+  require_near2far_adjoint_local_contract(
       near, targets, local_chunk_count, local_source_points,
       2 * nperiods + 1, "2D two-GPU periodic/Bloch Near2Far adjoint");
   trace_stage("after-adjoint");
@@ -18526,7 +18955,7 @@ void require_near2far_cylindrical_two_gpu_mpi_contract() {
   require_near2far_complex_agreement(
       cpu_fields, cuda_fields,
       "cylindrical two-GPU periodic/Bloch Near2Far CPU oracle");
-  require_near2far_adjoint_two_gpu_local_contract(
+  require_near2far_adjoint_local_contract(
       near, targets, local_chunk_count, local_source_points,
       2 * nperiods + 1,
       "cylindrical two-GPU periodic/Bloch Near2Far adjoint");
@@ -19761,7 +20190,13 @@ void require_near2far3d_same_snapshot_equivalence() {
 void require_near2far3d_public_periodic_constructor() {
   gpu::set_backend(gpu::backend_mode::cuda);
   const grid_volume gv = vol3d(2.0, 1.8, 1.6, 8.0);
-  structure s(gv, vacuum, no_pml());
+  // Keep all ranks on the full-cell XY monitor, including decompositions
+  // that would otherwise introduce a split along its normal Z direction.
+  const auto partition = count_processors() > 2
+      ? make_monitor_slab_partition(gv, X, 0, count_processors())
+      : nullptr;
+  structure s(gv, vacuum, no_pml(), identity(), 0, 0.5, false,
+              DEFAULT_SUBPIXEL_TOL, DEFAULT_SUBPIXEL_MAXEVAL, partition.get());
   fields f(&s, 0.0, 0.0, true, 64, 64);
   const vec center = gv.center();
   constexpr double bloch_x = 0.11;
@@ -20191,8 +20626,10 @@ void write_near2far_mpi_evidence(const char *path,
     require(count_processors() == 2,
             "Near2Far selection mismatch probe requires two MPI ranks");
     if (my_rank() == 1) {
-      if (std::strcmp(selection_mismatch, "optout") == 0)
+      if (std::strcmp(selection_mismatch, "optout") == 0) {
         setenv("MEEP_GPU_DISABLE_RESIDENT_NEAR2FAR", "1", 1);
+        meep::gpu::detail::refresh_step_environment_for_testing();
+      }
       else if (std::strcmp(selection_mismatch, "backend") == 0)
         gpu::set_backend(gpu::backend_mode::cpu);
       else
@@ -20228,8 +20665,10 @@ void write_near2far_mpi_evidence(const char *path,
             "Near2Far rank-local CUDA selection mismatch did not fail closed "
             "on every rank");
     if (my_rank() == 1 &&
-        std::strcmp(selection_mismatch, "optout") == 0)
+        std::strcmp(selection_mismatch, "optout") == 0) {
       unsetenv("MEEP_GPU_DISABLE_RESIDENT_NEAR2FAR");
+      meep::gpu::detail::refresh_step_environment_for_testing();
+    }
     gpu::set_backend(gpu::backend_mode::cpu);
     near.remove();
     if (am_master())
@@ -21511,40 +21950,82 @@ void require_automatic_phase_batch_policy_boundaries() {
           operations, boundary_blocks, per_operation_limit + 1u,
           multiprocessors),
       "automatic phase-batch policy accepted a pathologically skewed phase");
-  constexpr std::size_t curl_boundary_blocks =
-      static_cast<std::size_t>(multiprocessors) * 24u;
+  for (const std::size_t curl_operations : {3u, 4u, 9u, 18u, 81u}) {
+    const std::size_t curl_boundary_blocks =
+        (curl_operations - 1u) * 1100u;
+    const std::size_t largest_operation =
+        curl_boundary_blocks - curl_operations + 1u;
+    require(
+        gpu::detail::automatic_curl_phase_batch_selected(
+            curl_operations, curl_boundary_blocks, largest_operation) &&
+            !gpu::detail::automatic_curl_phase_batch_selected(
+                curl_operations, curl_boundary_blocks + 1u,
+                largest_operation),
+        "automatic curl blocks-per-saved-launch boundary is not exact");
+  }
   require(
       gpu::detail::automatic_curl_phase_batch_selected(
-          operations, curl_boundary_blocks,
-          curl_boundary_blocks / operations, multiprocessors) &&
+          8u, 687u, 139u) &&
           !gpu::detail::automatic_curl_phase_batch_selected(
-              operations, curl_boundary_blocks + 1u,
-              curl_boundary_blocks / operations, multiprocessors) &&
-          !gpu::detail::automatic_curl_phase_batch_selected(
-              operations, curl_boundary_blocks,
-              static_cast<std::size_t>(multiprocessors) * 12u + 1u,
-              multiprocessors),
-      "automatic curl phase-wide block/SM boundary is not exact");
-  require(
-      gpu::detail::automatic_curl_phase_batch_selected(
-          8u, 687u, 139u, multiprocessors) &&
-          !gpu::detail::automatic_curl_phase_batch_selected(
-              8u, 8192u, 2048u, multiprocessors),
+              8u, 8192u, 2048u),
       "automatic curl policy did not distinguish launch-bound production "
       "topology from a large stress-grid phase");
   require(
-      !gpu::detail::automatic_curl_phase_batch_selected(
-          operations - 1u, 1u, 1u, multiprocessors) &&
+      !gpu::detail::automatic_curl_phase_batch_selected(0u, 1u, 1u) &&
+          !gpu::detail::automatic_curl_phase_batch_selected(1u, 1u, 1u) &&
+          !gpu::detail::automatic_curl_phase_batch_selected(2u, 1u, 1u) &&
+          !gpu::detail::automatic_curl_phase_batch_selected(3u, 0u, 1u) &&
+          !gpu::detail::automatic_curl_phase_batch_selected(3u, 1u, 0u) &&
+          !gpu::detail::automatic_curl_phase_batch_selected(3u, 1u, 2u) &&
           !gpu::detail::automatic_curl_phase_batch_selected(
-              operations, 0u, 1u, multiprocessors) &&
+              std::numeric_limits<std::size_t>::max(), 1u, 1u),
+      "automatic curl phase-batch policy accepted an underfilled, "
+      "inconsistent, or unrepresentable topology");
+  const std::size_t largest_saved_launch_count =
+      std::numeric_limits<std::size_t>::max() / 1100u;
+  require(
+      gpu::detail::automatic_curl_phase_batch_selected(
+          largest_saved_launch_count + 1u,
+          largest_saved_launch_count * 1100u, 1100u) &&
           !gpu::detail::automatic_curl_phase_batch_selected(
-              operations, 1u, 0u, multiprocessors) &&
-          !gpu::detail::automatic_curl_phase_batch_selected(
-              operations, 1u, 2u, multiprocessors) &&
-          !gpu::detail::automatic_curl_phase_batch_selected(
-              operations, 1u, 1u, 0),
-      "automatic curl phase-batch policy accepted an underfilled or "
-      "inconsistent topology");
+              largest_saved_launch_count + 2u, 1100u, 1100u),
+      "automatic curl phase-batch budget overflow boundary is not exact");
+
+  // Single-rank, real-field PML-box counts from the 2026-11-29 sweep.
+  // Each axis splits into p+1, n-2*(p+1), p+1 owned cells, p=min(16,n/8).
+  // Each operation contributes ceil(chunk_cells/256) logical blocks.
+  const struct {
+    std::size_t operations;
+    std::size_t blocks;
+    std::size_t maximum_blocks;
+    bool selected;
+  } curl_cases[] = {
+      {3, 393, 391, true},          // 1D 100000, both phases
+      {18, 2058, 893, true},        // 2D 512, B
+      {9, 1029, 893, true},         // 2D 512, D
+      {18, 8202, 3829, true},       // 2D 1024, B
+      {9, 4101, 3829, true},        // 2D 1024, D
+      {18, 32778, 15845, false},    // 2D 2048, B
+      {9, 16389, 15845, false},     // 2D 2048, D
+      {18, 131082, 64453, false},   // 2D 4096, B
+      {9, 65541, 64453, false},     // 2D 4096, D
+      {81, 1338, 154, true},        // 3D 48, both phases
+      {81, 1701, 215, true},        // 3D 52
+      {81, 2058, 250, true},        // 3D 56
+      {81, 3105, 381, true},        // 3D 64 (also gold)
+      {81, 10410, 1340, true},      // 3D 96
+      {81, 24633, 3245, true},      // 3D 128 (also gold)
+      {81, 82992, 15408, true},     // 3D 192
+      {81, 196647, 42739, false},   // 3D 256 (also gold/dielectric)
+      {81, 384030, 91382, false},   // 3D 320
+      {81, 750060, 191516, false}   // 3D 400
+  };
+  for (const auto &test : curl_cases)
+    require(
+        gpu::detail::automatic_curl_phase_batch_selected(
+            test.operations, test.blocks, test.maximum_blocks) ==
+            test.selected,
+        "automatic curl policy disagrees with a measured PML-box crossover");
   require(
       !gpu::detail::automatic_dft_multi_monitor_batch_selected(0) &&
           !gpu::detail::automatic_dft_multi_monitor_batch_selected(3) &&
@@ -22810,26 +23291,29 @@ run_persistent_dft_after_fields_destruction(
     for (int step = 0; step < 40; ++step) f.step();
     if (clear_before_destruction) {
       f.clear_dft_monitors();
+      bool local_attached = true;
       for (dft_chunk *chunk = monitor->chunks; chunk;
            chunk = chunk->next_in_dft)
-        require(chunk->fc != nullptr,
-                "clear_dft_monitors prematurely detached a live adjoint "
-                "monitor from its fields chunk");
+        local_attached = local_attached && chunk->fc != nullptr;
+      require(local_attached,
+              "clear_dft_monitors prematurely detached a live adjoint "
+              "monitor from its fields chunk");
     }
     // Do not synchronize the monitor here.  The fields_chunk destructor is
     // responsible for publishing a persistent, device-authoritative DFT.
   }
 
   std::vector<std::complex<double> > values;
+  bool local_detached = true;
   for (dft_chunk *chunk = monitor->chunks; chunk;
        chunk = chunk->next_in_dft) {
-    require(chunk->persist && chunk->fc == nullptr,
-            "persistent DFT was not detached from its destroyed fields "
-            "chunk");
+    local_detached = local_detached && chunk->persist && chunk->fc == nullptr;
     const std::size_t count = chunk->N * chunk->omega.size();
     for (std::size_t index = 0; index < count; ++index)
       values.push_back(chunk->dft[index]);
   }
+  require(local_detached,
+          "persistent DFT was not detached from its destroyed fields chunk");
   require(!values.empty(),
           "persistent DFT destruction regression captured no values");
   monitor->remove();
@@ -22846,18 +23330,22 @@ void require_persistent_dft_survives_fields_destruction() {
             gpu::backend_mode::cuda, clear_before_destruction);
     require(cpu.size() == cuda.size(),
             "persistent DFT destruction changed result size");
+    // Local monitor storage can have different lengths on different ranks.
+    // require() is collective, so reduce once after checking all local values.
+    bool local_values_match = true;
     for (std::size_t index = 0; index < cpu.size(); ++index) {
       const double error = std::abs(cpu[index] - cuda[index]);
       const double tolerance =
           2e-5 + 8e-4 * std::max(std::abs(cpu[index]),
                                   std::abs(cuda[index]));
-      require(error <= tolerance,
-              clear_before_destruction
-                  ? "clear_dft_monitors lost a device-authoritative "
-                    "persistent CUDA DFT when fields was destroyed"
-                  : "persistent CUDA DFT lost device-authoritative values "
-                    "when fields was destroyed");
+      local_values_match = local_values_match && error <= tolerance;
     }
+    require(local_values_match,
+            clear_before_destruction
+                ? "clear_dft_monitors lost a device-authoritative "
+                  "persistent CUDA DFT when fields was destroyed"
+                : "persistent CUDA DFT lost device-authoritative values "
+                  "when fields was destroyed");
   }
 }
 
@@ -22972,6 +23460,7 @@ double run_mutated_dft_frequencies(gpu::backend_mode mode,
       chunk->update_dft(time);
   };
   const auto require_phase_cache = [&monitor](double time) {
+    bool local_phases_match = true;
     for (dft_chunk *chunk = monitor.chunks; chunk;
          chunk = chunk->next_in_dft)
       for (std::size_t frequency = 0; frequency < chunk->omega.size();
@@ -22981,11 +23470,12 @@ double run_mutated_dft_frequencies(gpu::backend_mode mode,
         const std::complex<double> observed(
             chunk->dft_phase[frequency].real(),
             chunk->dft_phase[frequency].imag());
-        require(std::abs(observed - expected) <=
-                    2e-6 * std::max(1.0, std::abs(expected)),
-                "dft_chunk::dft_phase did not retain its public cache "
-                "semantics");
+        local_phases_match =
+            local_phases_match && std::abs(observed - expected) <=
+                2e-6 * std::max(1.0, std::abs(expected));
       }
+    require(local_phases_match,
+            "dft_chunk::dft_phase did not retain its public cache semantics");
   };
   const gpu::dispatch_statistics before_baseline =
       gpu::get_dispatch_statistics();
@@ -22999,10 +23489,15 @@ double run_mutated_dft_frequencies(gpu::backend_mode mode,
       before_baseline.host_to_device_bytes;
 
   std::uint64_t refreshed_frequency_bytes = 0;
+  bool local_frequency_counts_match = true;
+  for (dft_chunk *chunk = monitor.chunks; chunk;
+       chunk = chunk->next_in_dft)
+    local_frequency_counts_match =
+        local_frequency_counts_match && chunk->omega.size() == 3;
+  require(local_frequency_counts_match,
+          "DFT mutation regression found an unexpected frequency count");
   for (dft_chunk *chunk = monitor.chunks; chunk;
        chunk = chunk->next_in_dft) {
-    require(chunk->omega.size() == 3,
-            "DFT mutation regression found an unexpected frequency count");
     chunk->omega[0] += 0.173;
     refreshed_frequency_bytes +=
         static_cast<std::uint64_t>(chunk->omega.size() * sizeof(double));
@@ -23263,10 +23758,10 @@ void require_distributed_boundary_timing() {
 }
 
 void require_distributed_dft_decimation_consensus() {
-  require(count_processors() == 2,
-          "DFT decimation consensus regression requires two MPI ranks");
+  require(count_processors() > 1,
+          "DFT decimation consensus regression requires multiple MPI ranks");
   const grid_volume gv = vol2d(2.5, 2.0, 12.0);
-  structure s(gv, vacuum, no_pml(), identity(), 2);
+  structure s(gv, vacuum, no_pml(), identity(), count_processors());
   fields f(&s, 0.0, 0.0, true, 64);
   f.use_real_fields();
   gaussian_src_time source(0.31, 0.12);
@@ -23352,6 +23847,53 @@ int main(int argc, char **argv) {
   initialize mpi(argc, argv);
 
   try {
+    // These focused probes encode two specific ownership roles, a pair of
+    // device claims, or an exact two-rank cancellation/timing oracle. Do not
+    // run a partial probe (or print PASS) with a different communicator size.
+    const auto skip_rank_fixture = [](const char *option, const char *needs) {
+      if (!std::getenv(option)) return false;
+      std::cout << "SKIP: " << option << " needs " << needs << " ("
+                << count_processors() << " ranks, rank " << my_rank()
+                << ")\n";
+      return true;
+    };
+    if (count_processors() != 2) {
+      const char *two_rank_probes[] = {
+          "MEEP_GPU_TEST_NEAR2FAR_2D_MPI_ONLY",
+          "MEEP_GPU_TEST_NEAR2FAR_CYL_MPI_ONLY",
+          "MEEP_GPU_TEST_NEAR2FAR_CROSS_RANK_CANCELLATION",
+          "MEEP_GPU_TEST_DYNAMIC_CLAIM_ONLY",
+          "MEEP_GPU_TEST_DFT_CHECKPOINT_D2H_RANK_FAILURE",
+          "MEEP_GPU_TEST_DFT_CHECKPOINT_H2D_RANK_FAILURE",
+          "MEEP_GPU_TEST_DFT_OUTPUT_MPI_RENAME_FAILURE_ONLY",
+          "MEEP_GPU_TEST_DFT_OUTPUT_MPI_ONLY",
+          "MEEP_GPU_TEST_INTEGRATE2_SWAPPED_OWNERSHIP",
+          "MEEP_GPU_TEST_INTEGRATE2_RANK_FAILURE",
+          "MEEP_GPU_TEST_BOUNDARY_TIMING_ONLY"};
+      for (const char *option : two_rank_probes)
+        if (skip_rank_fixture(option, "exactly two MPI ranks")) return 0;
+    }
+    if (count_processors() > 2) {
+      // These modes select a singleton test or a separate two-rank fixture.
+      const char *one_or_two_rank_probes[] = {
+          "MEEP_GPU_TEST_DFT_CHECKPOINT_ONLY",
+          "MEEP_GPU_TEST_DFT_MATERIALIZATION_ONLY",
+          "MEEP_GPU_TEST_DFT_OUTPUT_STAGING_ONLY",
+          "MEEP_GPU_TEST_DFT_OUTPUT_COLLAPSED_ONLY",
+          "MEEP_GPU_TEST_SPARSE_LORENTZIAN_QUIESCENCE_FAILURE_ONLY"};
+      for (const char *option : one_or_two_rank_probes)
+        if (skip_rank_fixture(option, "one or two MPI ranks")) return 0;
+    }
+    if (std::getenv("MEEP_GPU_TEST_GYROTROPIC_CPU_ONLY")) {
+      require_gyrotropic_contract(false);
+      for (gyrotropy_model model : {GYROTROPIC_LORENTZIAN, GYROTROPIC_DRUDE,
+                                    GYROTROPIC_SATURATED})
+        for (test_dimension dimension : {two_dimensional_case, three_dimensional_case})
+          (void)run_gyrotropic_case(gpu::backend_mode::cpu, model, dimension);
+      if (am_master()) std::cout << "PASS: CPU gyrotropic state and slab contract\n";
+      return 0;
+    }
+
     if (std::getenv("MEEP_GPU_TEST_NEAR2FAR_DIMENSION_ONLY")) {
       require(count_processors() == 1,
               "Near2Far dimension regression requires one MPI rank");
@@ -23372,8 +23914,8 @@ int main(int argc, char **argv) {
       return 0;
     }
     if (std::getenv("MEEP_GPU_TEST_NEAR2FAR_ADJOINT_MPI_CPU_ONLY")) {
-      require(count_processors() == 2,
-              "MPI adjoint Near2Far CPU regression requires two ranks");
+      require(count_processors() > 1,
+              "MPI adjoint Near2Far CPU regression requires multiple ranks");
       require_near2far_adjoint_cpu_reference();
       if (am_master())
         std::cout << "PASS: distributed CPU adjoint Near2Far source profiles "
@@ -23401,6 +23943,15 @@ int main(int argc, char **argv) {
     }
     if (const char *near2far_evidence =
             std::getenv("MEEP_GPU_TEST_NEAR2FAR_EVIDENCE_WRITE")) {
+      if (count_processors() != 2) {
+        const char *two_rank_probes[] = {
+            "MEEP_GPU_TEST_NEAR2FAR_METADATA_MISMATCH",
+            "MEEP_GPU_TEST_NEAR2FAR_SELECTION_MISMATCH",
+            "MEEP_GPU_TEST_NEAR2FAR_CHUNKLESS_RANK",
+            "MEEP_GPU_TEST_NEAR2FAR_LOWLEVEL_DISTRIBUTED"};
+        for (const char *option : two_rank_probes)
+          if (skip_rank_fixture(option, "exactly two MPI ranks")) return 0;
+      }
       const char *backend =
           std::getenv("MEEP_GPU_TEST_NEAR2FAR_EVIDENCE_BACKEND");
       if (!backend || !*backend)
@@ -23551,6 +24102,10 @@ int main(int argc, char **argv) {
       divide_parallel_processes(groups);
     }
     if (std::getenv("MEEP_GPU_TEST_PREFLIGHT_ONLY")) {
+      if (count_processors() != 2 && skip_rank_fixture(
+              "MEEP_GPU_TEST_EXPECT_POSITIVE_OVERSUBSCRIPTION",
+              "exactly two MPI ranks"))
+        return 0;
       gpu::reset_dispatch_statistics();
       const grid_volume gv = vol2d(1.4, 1.2, 8.0);
       structure s(gv, vacuum, no_pml());
@@ -23774,7 +24329,7 @@ int main(int argc, char **argv) {
       require_distributed_dft_decimation_consensus();
       return 0;
     }
-    if (count_processors() == 2)
+    if (count_processors() > 1)
       require_distributed_dft_decimation_consensus();
     require_distributed_component_allocation_consensus();
     require_fields_tile_base_contract();
@@ -23786,6 +24341,7 @@ int main(int argc, char **argv) {
     const bool every_runtime_available =
         and_to_all(local_runtime_available);
     bool cuda_available = every_runtime_available;
+    if (!cuda_available) require_integrated_ade_state_contract(false);
     if (any_runtime_available != every_runtime_available)
       diagnostic = "CUDA runtime availability differs between MPI ranks";
     if (cuda_available) {
@@ -23804,6 +24360,20 @@ int main(int argc, char **argv) {
       }
       else
         cuda_available = every_rank_cuda_active;
+    }
+
+    if (std::getenv("MEEP_GPU_TEST_GYROTROPIC_ONLY")) {
+      require(cuda_available, "gyrotropic CUDA regression requires CUDA");
+      require_gyrotropic_contract(true);
+      for (gyrotropy_model model : {GYROTROPIC_LORENTZIAN, GYROTROPIC_DRUDE,
+                                    GYROTROPIC_SATURATED})
+        for (test_dimension dimension : {two_dimensional_case, three_dimensional_case}) {
+          const auto cpu = run_gyrotropic_case(gpu::backend_mode::cpu, model, dimension);
+          const auto cuda = run_gyrotropic_case(gpu::backend_mode::cuda, model, dimension);
+          compare_results(cpu, cuda, dimension);
+        }
+      if (am_master()) std::cout << "PASS: CPU/CUDA gyrotropic state and slab contract\n";
+      return 0;
     }
     const bool ade_state_only =
         std::getenv("MEEP_GPU_TEST_ADE_STATE_ONLY") != nullptr;
@@ -23857,13 +24427,23 @@ int main(int argc, char **argv) {
         if (device.compatible)
           compatible_ordinals.push_back(device.ordinal);
       const char *device_override = std::getenv("MEEP_GPU_DEVICE");
+      const char *oversubscription = std::getenv("MEEP_GPU_ALLOW_OVERSUBSCRIBE");
+      const bool allow_oversubscription =
+          oversubscription && (std::strcmp(oversubscription, "1") == 0 ||
+                               std::strcmp(oversubscription, "true") == 0 ||
+                               std::strcmp(oversubscription, "yes") == 0);
+      require(!compatible_ordinals.empty(), "CUDA has no compatible devices");
+      const std::size_t node_rank = static_cast<std::size_t>(my_node_rank());
+      // Explicit sharing maps excess node-local ranks cyclically onto devices.
       const int expected_device =
           device_override && *device_override
               ? static_cast<int>(std::strtol(device_override, nullptr, 10))
               : compatible_ordinals.size() == 1
                     ? compatible_ordinals.front()
                     : compatible_ordinals.at(
-                          static_cast<std::size_t>(my_node_rank()));
+                          allow_oversubscription
+                              ? node_rank % compatible_ordinals.size()
+                              : node_rank);
       const bool local_mapping_correct =
           gpu::selected_device() == expected_device;
       require(and_to_all(local_mapping_correct),
@@ -24147,7 +24727,7 @@ int main(int argc, char **argv) {
         require_mixed_dispersive_multi_gpu_contract();
         if (am_master())
           std::cout
-              << "PASS: anisotropic Lorentz+Drude CPU/2-GPU agreement and "
+              << "PASS: anisotropic Lorentz+Drude CPU/distributed-CUDA agreement and "
                  "remote-boundary transport\n";
         gpu::set_backend(gpu::backend_mode::cpu);
         return 0;
@@ -24707,6 +25287,9 @@ int main(int argc, char **argv) {
       require_finite_check_plan_lifecycle();
       require_boundary_descriptor_fast_replay_contract();
       require_boundary_event_record_failure_fallback();
+      require_ordered_polarization_subtraction();
+      require_boundary_preparation_array_identities();
+      require_boundary_preparation_invalidation();
       require_prepared_span_cache_lifecycle();
       require_resident_host_write_transaction();
       require_material_phasing_mirror_reuse();
@@ -24893,6 +25476,8 @@ int main(int argc, char **argv) {
     return 0;
   }
   catch (const std::exception &error) {
+    // A rank-local exception must not finalize while peers wait in collectives.
+    if (count_processors() > 1) meep::abort("FAIL: %s", error.what());
     std::cerr << "FAIL: " << error.what() << '\n';
     return 1;
   }

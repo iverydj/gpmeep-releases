@@ -1188,7 +1188,7 @@ double dft_chunk::norm2(grid_volume fgv) const {
   // rebuilding a second binary. This is intentionally opt-in and is also
   // useful when diagnosing a new CUDA architecture.
   const bool disable_cuda_norm_reduction =
-      getenv("MEEP_GPU_DISABLE_DFT_NORM_REDUCTION") != nullptr;
+      gpu::detail::step_environment(gpu::detail::step_environment_key::disable_dft_norm_reduction) != nullptr;
   if (gpu::detail::cuda_active() && !disable_cuda_norm_reduction) {
     const std::ptrdiff_t *point_indices = nullptr;
     size_t selected_point_count = N;

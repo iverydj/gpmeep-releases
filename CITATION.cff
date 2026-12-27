@@ -1,10 +1,12 @@
 cff-version: 1.2.0
 message: >-
   If you use gpmeep, please cite this gpmeep software release and the upstream
-  Meep paper listed in the references.
+  Meep paper listed in the references. This is a source-only release.
+  No new binary package is published. The latest binary remains v1.1.0.
 title: "gpmeep: CUDA-accelerated, multi-GPU Meep distribution"
 type: software
-version: 1.1.0-dev
+version: 1.2.0
+date-released: 2026-12-27
 authors:
   - family-names: Yi
     given-names: Dong-Joon

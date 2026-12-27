@@ -18,6 +18,7 @@ def environment_override(**changes):
                 os.environ.pop(name, None)
             else:
                 os.environ[name] = value
+        _meep._gpu_refresh_step_environment_for_testing()
         yield
     finally:
         for name, value in saved.items():
@@ -25,6 +26,8 @@ def environment_override(**changes):
                 os.environ.pop(name, None)
             else:
                 os.environ[name] = value
+
+        _meep._gpu_refresh_step_environment_for_testing()
 
 
 def run_with_explicit_qualification_acknowledgement(simulation, **kwargs):
@@ -46,6 +49,12 @@ def run_with_explicit_qualification_acknowledgement(simulation, **kwargs):
 
 
 class TestGpuBackend(unittest.TestCase):
+    def setUp(self):
+        # Qualification and invalidation checks require the explicit handshake.
+        mismatch_mode = environment_override(MEEP_GPU_BACKEND_MISMATCH="error")
+        mismatch_mode.__enter__()
+        self.addCleanup(mismatch_mode.__exit__, None, None, None)
+
     def tearDown(self):
         mp.gpu.set_backend("cpu")
 
@@ -933,7 +942,7 @@ class TestGpuBackend(unittest.TestCase):
             self.assertTrue(all(value == 0 for value in statistics["resident_point_reads"].values()))
             self.assertGreater(statistics["boundaries"]["cpu_boundary_calls"], 0)
             self.assertEqual(statistics["boundaries"]["cuda_boundary_calls"], 0)
-            self.assertEqual(len(statistics["boundary_execution"]), 20)
+            self.assertEqual(len(statistics["boundary_execution"]), 21)
             self.assertTrue(all(value == 0 for value in statistics["boundary_execution"].values()))
             mp.gpu.reset_statistics()
             self.assertTrue(all(
@@ -995,11 +1004,12 @@ class TestGpuBackend(unittest.TestCase):
                     self.assertGreater(counters["prepare_calls"], 0)
                     self.assertGreater(counters["prepared_arrays"], 0)
                     if span_cache_disabled:
+                        self.assertEqual(counters["prepare_reuses"], 0)
                         self.assertGreater(counters["span_cache_bypasses"], 0)
                         self.assertEqual(counters["span_cache_hits"], 0)
                         self.assertEqual(counters["span_cache_misses"], 0)
                     else:
-                        self.assertGreater(counters["span_cache_hits"], 0)
+                        self.assertGreater(counters["prepare_reuses"], 0)
                         self.assertGreater(counters["span_cache_misses"], 0)
                         self.assertEqual(counters["span_cache_bypasses"], 0)
                     self.assertGreater(counters["prepare_host_nanoseconds"], 0)

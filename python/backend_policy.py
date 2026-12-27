@@ -1,6 +1,7 @@
 """Explicit CPU/CUDA recommendation guard for gpmeep v1.1.0.
 
-The policy advises and guards; it never selects or changes the backend.
+The policy warns and proceeds by default; stopping requires
+MEEP_GPU_BACKEND_MISMATCH=error. It never selects or changes the backend.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ import textwrap
 import types
 import typing
 import unittest
+import warnings
 import weakref
 from pathlib import Path
 from typing import Any
@@ -128,13 +130,68 @@ else:
         _NATIVE_EXTERNAL_SOURCE_COLLECTOR = None
 
 
-POLICY_VERSION = "gpmeep-v110-explicit-backend-guard-v24"
-PROFILER_OR_ABLATION_ID = "v110-m1-m2-aunp-crossover-calibration"
-MINIMUM_RANK_LOCAL_CELLS = 524_288
+POLICY_VERSION = "gpmeep-v110-explicit-backend-guard-v32"
+PROFILER_OR_ABLATION_ID = "v120-dimension-dispersion-crossover-20261129-2b631771"
+# (extended directions, dispersive): minimum stored cells per rank.
+# None means CUDA is not recommended at any size.
+MINIMUM_RANK_LOCAL_CELLS = {
+    (3, False): 131_072,
+    (3, True): 49_152,
+    (2, False): 786_432,
+    (2, True): 131_072,
+    (1, False): 1_048_576,
+    (1, True): 98_304,
+    (0, False): None,
+    (0, True): None,
+}
 MINIMUM_EXPECTED_TIMESTEPS = 256
-BYTES_PER_LOCAL_CELL = 1024
-FIXED_DEVICE_BYTES = 64 * 1024 * 1024
-DEVICE_CAPACITY_FRACTION = 0.80
+# Device-memory model of the backend guard (gpmeep v1.2.0).
+#
+# v1.1.x assumed 1024 bytes for every cell, which refused problems that use a
+# small fraction of the device (a 2.4e7-cell vacuum problem needs about 1.7 GB).
+# The coefficients below are upper bounds taken from device-memory measurements
+# on an RTX 3090 Ti (FP32 fields): field arrays 42 B/cell, a material tensor
+# (permittivity or permeability, only when some medium is not vacuum) 13-38,
+# each susceptibility term 33 everywhere plus 12 where the medium is present,
+# absorbing layers 23-67 extra per cell inside them, DFT 11-21 per stored
+# sample, fixed overhead 330-440 MiB. An estimate that is still too low is not
+# a safety problem: device allocation then fails with a CUDA out-of-memory
+# error before any time step.
+#
+# 2D measurements on an RTX 3090 (gpmeep 52b53c2c, FP32), slopes between
+# 2048^2 and 4096^2 cells, half filled with the medium, in bytes per cell:
+# medium                  Hz source   Ez source   both sources   old estimate
+# vacuum                       23.7        20.7           44.3           57.7
+# epsilon 12                   31.5        24.7           56.3           97.7
+# Au (6 susceptibility terms) 177.8        97.7          275.7          385.7
+# Au, PML 15%                 183.3           -              -          408.7
+# PML is 5% of the side on every side unless stated; fixed overhead was
+# 250-350 MiB. An in-plane GaussianBeamSource matched the Hz point source.
+# A single polarization family halves the per-cell estimate. This inference
+# cannot see fields retained from an earlier run with other sources; an
+# underestimate has the allocation-failure behavior described above.
+#
+# Lorentzian/Drude device mirrors (src/susceptibility.cpp and
+# resident_update_lorentzian_fp32 in src/gpu_backend.cpp): each active component
+# has FP32 P and auxiliary arrays (8 B/cell per real/imaginary part), plus a
+# diagonal sigma array (4 B/cell, shared between real/imaginary parts).
+# Each nonzero offdiagonal pair adds two distinct sigma arrays (8 B/cell).
+# Thus 3D or both 2D families need 36/60 B/cell (real/complex) for diagonal
+# sigma, up to 60/84 with all three offdiagonal pairs. The 48/96 allowance
+# needs only a 4/12-byte real-field supplement for two/three nonzero pairs.
+# A diagonal 2D single-family term has one or two active components: 12/24
+# bytes real, 20/40 complex, bounded by the halved allowance (24/48).
+# Any offdiagonal sigma already disables that halving in _two_d_families.
+FIELD_BYTES_PER_CELL = 44
+MATERIAL_TENSOR_BYTES_PER_CELL = 40
+SUSCEPTIBILITY_BYTES_PER_CELL = 48
+ABSORBER_EXTRA_BYTES_PER_CELL = 72
+DFT_BYTES_PER_SAMPLE = 24
+DFT_COMPONENT_BOUND = 6
+COMPLEX_FIELD_FACTOR = 2
+TWO_D_SINGLE_FAMILY_FACTOR = 0.5
+FIXED_DEVICE_BYTES = 512 * 1024 * 1024
+DEVICE_CAPACITY_FRACTION = 0.90
 MINIMUM_REASON_BYTES = 8
 MAXIMUM_REASON_BYTES = 512
 MAXIMUM_CALLABLE_DEPENDENCIES = 2048
@@ -166,8 +223,20 @@ class BackendRecommendationError(RuntimeError):
     """A recommendation contract or acknowledgement was malformed."""
 
 
+class _CannotCanonicalizeExactly(BackendRecommendationError):
+    """Valid user state has no supported exact representation.
+
+    Only this exception permits workload identity fallback. Authentication
+    failures, malformed state, and broken invariants must use the base error.
+    """
+
+
+class BackendRecommendationWarning(UserWarning):
+    """A mismatch was accepted or workload rank consistency is incomplete."""
+
+
 class BackendRecommendationMismatch(BackendRecommendationError):
-    """The selected backend differs from the guarded recommendation."""
+    """An explicit error-mode mismatch requires an exact acknowledgement."""
 
     def __init__(self, message: str, challenge: str, telemetry: dict[str, Any]):
         super().__init__(message)
@@ -592,6 +661,13 @@ _ACKNOWLEDGED_POLICY_SCOPES: weakref.WeakKeyDictionary[
 _ACKNOWLEDGED_POLICY_SCOPE_SEQUENCE = 0
 _ACKNOWLEDGED_PROCESS_POLICY_SCOPES: dict[str, dict[str, Any]] = {}
 _ACKNOWLEDGED_PROCESS_POLICY_SCOPE_SEQUENCE = 0
+_WARNED_BACKEND_MISMATCH_CLASSES: set[str] = set()
+_WARNED_INEXACT_MPI_WORKLOAD = False
+# Enabled only while the guard fingerprints workload state. Direct calls to
+# the exact canonicalizer (including its integrity audits) remain strict.
+_WORKLOAD_IDENTITY_REFERENCES = contextvars.ContextVar(
+    "gpmeep_workload_identity_references", default=None
+)
 _LAST_TELEMETRY: dict[str, Any] | None = None
 _DEVICE_INVENTORY_CACHE: dict[str, Any] | None = None
 _DEVICE_INVENTORY_ENVIRONMENT_NAMES = (
@@ -602,6 +678,11 @@ _DEVICE_INVENTORY_ENVIRONMENT_NAMES = (
     "CUDA_VISIBLE_DEVICES",
     "CUDA_DEVICE_ORDER",
     "NVIDIA_VISIBLE_DEVICES",
+)
+_POLICY_ENVIRONMENT_NAMES = (
+    *_DEVICE_INVENTORY_ENVIRONMENT_NAMES,
+    "MEEP_GPU_DISABLE_BACKEND_ACK_SCOPE_CACHE",
+    "MEEP_GPU_BACKEND_MISMATCH",
 )
 
 
@@ -614,6 +695,7 @@ def _reset_after_fork_child() -> None:
     global _ACKNOWLEDGED_POLICY_SCOPE_SEQUENCE
     global _ACKNOWLEDGED_PROCESS_POLICY_SCOPE_SEQUENCE, _LAST_TELEMETRY
     global _DEVICE_INVENTORY_CACHE
+    global _WARNED_BACKEND_MISMATCH_CLASSES, _WARNED_INEXACT_MPI_WORKLOAD
     _LOCK = threading.RLock()
     _PROCESS_PID = os.getpid()
     _PROCESS_NONCE = secrets.token_hex(32)
@@ -625,6 +707,8 @@ def _reset_after_fork_child() -> None:
     _ACKNOWLEDGED_POLICY_SCOPE_SEQUENCE = 0
     _ACKNOWLEDGED_PROCESS_POLICY_SCOPES = {}
     _ACKNOWLEDGED_PROCESS_POLICY_SCOPE_SEQUENCE = 0
+    _WARNED_BACKEND_MISMATCH_CLASSES = set()
+    _WARNED_INEXACT_MPI_WORKLOAD = False
     _LAST_TELEMETRY = None
     _DEVICE_INVENTORY_CACHE = None
 
@@ -729,8 +813,16 @@ _LATE_TRUSTED_MEEP_CLASS_INVENTORY = {
 class _CanonicalTraversal(set):
     """Cycle state plus a per-fingerprint callable dependency memo."""
 
-    def __init__(self, *, memoize_trusted_meep_dependency_graph: bool = False):
+    def __init__(
+        self, *, memoize_trusted_meep_dependency_graph: bool = False,
+        allow_inexact: bool = False,
+    ):
         super().__init__()
+        if type(allow_inexact) is not bool:
+            raise BackendRecommendationError(
+                "workload inexact canonicalization mode is malformed"
+            )
+        self.allow_inexact = allow_inexact
         if type(memoize_trusted_meep_dependency_graph) is not bool:
             raise BackendRecommendationError(
                 "trusted Meep dependency memoization mode is malformed"
@@ -2255,7 +2347,7 @@ def _native_proxy_python_state(owner: Any, simulation: Any) -> Any:
     python_state = {
         key: item for key, item in attributes.items() if key != "this"
     }
-    traversal = _CanonicalTraversal()
+    traversal = _CanonicalTraversal(allow_inexact=True)
     traversal.native_simulation_roots.add(id(simulation))
     traversal.object_references[id(owner)] = 0
     traversal.object_values[id(owner)] = owner
@@ -2374,7 +2466,7 @@ def _native_fields_state(simulation: Any) -> dict[str, Any]:
             raise BackendRecommendationError(
                 "initialized Python-backed native source inventory is malformed"
             )
-        traversal = _CanonicalTraversal()
+        traversal = _CanonicalTraversal(allow_inexact=True)
         native_state["external_source_states"] = _canonical(
             external_states, traversal
         )
@@ -2458,7 +2550,7 @@ def _python_rank_local_state(simulation: Any) -> dict[str, Any]:
             if _is_rank_local_indexed_source(source)
         ]
     traversal = _CanonicalTraversal(
-        memoize_trusted_meep_dependency_graph=True
+        memoize_trusted_meep_dependency_graph=True, allow_inexact=True
     )
     file_inputs: dict[str, Any] = {}
     if getattr(simulation, "load_single_parallel_file", True) is False:
@@ -2660,7 +2752,7 @@ def _numpy_array_token(np: Any, value: Any, seen: set[int]) -> dict[str, Any]:
         byte_offset = 0
     else:
         if not isinstance(base, _ORIGINAL_NUMPY_NDARRAY_TYPE):
-            raise BackendRecommendationError(
+            raise _CannotCanonicalizeExactly(
                 "NumPy arrays backed by non-ndarray exporters cannot be "
                 "canonicalized exactly"
             )
@@ -2997,7 +3089,7 @@ def _numpy_rng_token(np: Any, value: Any, seen: set[int]) -> dict[str, Any]:
                 "NumPy Generator bit generator cannot be canonicalized exactly"
             ) from error
         if type(bit_generator) is not _ORIGINAL_NUMPY_PCG64_TYPE:
-            raise BackendRecommendationError(
+            raise _CannotCanonicalizeExactly(
                 "only exact NumPy PCG64 generators can be canonicalized"
             )
         return {
@@ -3026,7 +3118,7 @@ def _numpy_rng_token(np: Any, value: Any, seen: set[int]) -> dict[str, Any]:
                 "pool": _numpy_seed_sequence_pool(value, seen),
             }
         }
-    raise BackendRecommendationError(
+    raise _CannotCanonicalizeExactly(
         "unsupported NumPy Generator, BitGenerator, or SeedSequence type "
         "cannot be canonicalized"
     )
@@ -3820,7 +3912,7 @@ def _trusted_stdlib_mutable_dependency_state(
                 "module:sys.modules",
                 "module:sys.path",
             }:
-                raise BackendRecommendationError(
+                raise _CannotCanonicalizeExactly(
                     "ambient standard-library module/path state cannot be "
                     "canonicalized as callback semantics"
                 )
@@ -4008,7 +4100,7 @@ def _reject_implicit_namespace_operations(
         if instruction.opname in forbidden
     }
     if unsupported:
-        raise BackendRecommendationError(
+        raise _CannotCanonicalizeExactly(
             "implicit import or class-building operations cannot be "
             "canonicalized exactly: " + ", ".join(sorted(unsupported))
         )
@@ -4021,7 +4113,7 @@ def _reject_implicit_namespace_operations(
         in {"__hash__", "__repr__", "__str__", "__format__"}
     }
     if sensitive_attributes:
-        raise BackendRecommendationError(
+        raise _CannotCanonicalizeExactly(
             "identity-sensitive special method access cannot be "
             "canonicalized exactly: "
             + ", ".join(sorted(sensitive_attributes))
@@ -4322,7 +4414,7 @@ def _referenced_namespace_dependencies(
     builtins_token: dict[str, Any] = {}
     for name in sorted(referenced_names):
         if name == "__builtins__":
-            raise BackendRecommendationError(
+            raise _CannotCanonicalizeExactly(
                 "direct builtins namespace access cannot be canonicalized exactly"
             )
         if name in global_namespace:
@@ -4338,7 +4430,7 @@ def _referenced_namespace_dependencies(
             dependency is dynamic
             for dynamic in _UNSUPPORTED_CALLABLE_BUILTINS
         ):
-            raise BackendRecommendationError(
+            raise _CannotCanonicalizeExactly(
                 "dynamic namespace, identity-sensitive, or nondeterministic "
                 "builtin cannot be canonicalized exactly"
             )
@@ -4397,7 +4489,7 @@ def _module_attribute_dependencies(
                 unresolved.add(name)
     if unresolved:
         names = ", ".join(sorted(unresolved))
-        raise BackendRecommendationError(
+        raise _CannotCanonicalizeExactly(
             "callable dynamically uses module state that cannot be bound "
             f"exactly: {names}"
         )
@@ -4430,7 +4522,7 @@ def _builtin_callable_token(value: Any, seen: set[int]) -> dict[str, Any]:
         "__format__",
         }
     ):
-        raise BackendRecommendationError(
+        raise _CannotCanonicalizeExactly(
             "identity-sensitive builtin method cannot be canonicalized exactly"
         )
     owner = getattr(value, "__objclass__", None)
@@ -4549,7 +4641,7 @@ def _instance_state(value: Any, seen: set[int]) -> dict[str, Any] | None:
                 extension_base = True
                 break
     if extension_base:
-        raise BackendRecommendationError(
+        raise _CannotCanonicalizeExactly(
             "instances with hidden extension-base state cannot be "
             "canonicalized exactly"
         )
@@ -4627,6 +4719,8 @@ def _instance_state(value: Any, seen: set[int]) -> dict[str, Any] | None:
     try:
         canonical_dictionary = _canonical(dictionary_state, seen)
         canonical_slots = _canonical(slot_state, seen)
+    except _CannotCanonicalizeExactly:
+        raise
     except BackendRecommendationError as error:
         raise BackendRecommendationError(
             "object state cannot be canonicalized exactly for "
@@ -4673,7 +4767,7 @@ def _shallow_function_token(
             }
         }
     if isinstance(value, (staticmethod, classmethod)):
-        raise BackendRecommendationError(
+        raise _CannotCanonicalizeExactly(
             "descriptor wrapper subclasses cannot be canonicalized exactly"
         )
     if type(value) is property:
@@ -4694,7 +4788,7 @@ def _shallow_function_token(
             }
         }
     if isinstance(value, property):
-        raise BackendRecommendationError(
+        raise _CannotCanonicalizeExactly(
             "property subclasses cannot be canonicalized exactly"
         )
     if value is None:
@@ -5089,6 +5183,8 @@ def _class_token(value: type, seen: set[int]) -> dict[str, Any]:
                 f"trusted standard-library class {name} was modified"
             )
         if value in _TRUSTED_STDLIB_CLASSES_REQUIRING_PROJECTION:
+            # This trusted-class shortcut requires an authenticated static
+            # projection; an identity token cannot authorize bypassing it.
             raise BackendRecommendationError(
                 f"trusted standard-library class {name} must be captured "
                 "through a statically projected method"
@@ -5123,7 +5219,10 @@ def _class_token(value: type, seen: set[int]) -> dict[str, Any]:
         _trusted_meep_dependency_is_unchanged(value, seen)
     ):
         raise BackendRecommendationError(
-            f"trusted Meep class {name} package dependency was modified"
+            f"trusted Meep class {name} package dependency was modified "
+            "(for example, by a method wrapper). Under MPI the guard cannot "
+            "compare this workload across ranks; remove the wrapper or "
+            "modification for MPI runs, or run with one process."
         )
     if isinstance(seen, _CanonicalTraversal):
         identity = id(value)
@@ -5323,7 +5422,7 @@ def _static_binding_attribute_names(
                 "__str__",
                 "__format__",
             }:
-                raise BackendRecommendationError(
+                raise _CannotCanonicalizeExactly(
                     "identity-sensitive special method access cannot be "
                     "canonicalized exactly"
                 )
@@ -5378,7 +5477,7 @@ def _static_nested_attribute_names(
                 "__str__",
                 "__format__",
             }:
-                raise BackendRecommendationError(
+                raise _CannotCanonicalizeExactly(
                     "identity-sensitive special method access cannot be "
                     "canonicalized exactly"
                 )
@@ -5706,6 +5805,20 @@ def _binding_token(
     return _canonical(value, seen)
 
 
+def _numpy_native_function_type() -> type | None:
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    function = getattr(np.random.randn, "__func__", None)
+    if function is None or type(function) is types.FunctionType:
+        return None
+    return type(function)
+
+
+_ORIGINAL_NUMPY_NATIVE_FUNCTION_TYPE = _numpy_native_function_type()
+
+
 def _callable_token(
     value: Any,
     seen: set[int],
@@ -5720,7 +5833,7 @@ def _callable_token(
             "attributes": _canonical(getattr(value, "__dict__", {}), seen),
         }
     if isinstance(value, functools.partial):
-        raise BackendRecommendationError(
+        raise _CannotCanonicalizeExactly(
             "functools.partial subclasses cannot be canonicalized exactly"
         )
     if isinstance(value, types.MethodType):
@@ -5801,6 +5914,13 @@ def _callable_token(
     }
     if code is not None:
         if type(function) is not types.FunctionType:
+            if type(function) is _ORIGINAL_NUMPY_NATIVE_FUNCTION_TYPE:
+                # Cython exposes a code object for introspection, not the
+                # executable native implementation or all of its hidden state.
+                # This is not spoofing, but is not exact Python bytecode either.
+                raise _CannotCanonicalizeExactly(
+                    "native callable implementation cannot be canonicalized exactly"
+                )
             raise BackendRecommendationError(
                 "callables with spoofed function code cannot be canonicalized "
                 "exactly"
@@ -5952,7 +6072,7 @@ def _callable_token(
     else:
         state = _instance_state(value, seen)
         if state is None:
-            raise BackendRecommendationError(
+            raise _CannotCanonicalizeExactly(
                 "callable state cannot be canonicalized exactly: "
                 f"{type(value).__module__}.{type(value).__qualname__}"
             )
@@ -5960,7 +6080,7 @@ def _callable_token(
         token["callable_class"] = _class_token(type(value), seen)
         implementation = getattr(type(value), "__call__", None)
         if type(implementation) is not types.FunctionType:
-            raise BackendRecommendationError(
+            raise _CannotCanonicalizeExactly(
                 "callables with hidden extension state cannot be "
                 "canonicalized exactly"
             )
@@ -5970,14 +6090,84 @@ def _callable_token(
     return token
 
 
+class _InexactWorkloadToken(dict):
+    """Internal marker; user dictionaries cannot impersonate this token."""
+
+
+def _workload_exact_projection(value: Any, path=(), non_exact_parts=None) -> Any:
+    """Strip local identities, preserving their positions, types and aliases."""
+    if isinstance(value, _InexactWorkloadToken):
+        if non_exact_parts is not None:
+            non_exact_parts.append({"path": list(path), "type": value["type"]})
+        return {"non_exact_type": value["type"]}
+    if isinstance(value, dict):
+        return {
+            key: _workload_exact_projection(item, (*path, key), non_exact_parts)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [
+            _workload_exact_projection(item, (*path, index), non_exact_parts)
+            for index, item in enumerate(value)
+        ]
+    return value
+
+
 def _canonical(value: Any, seen: set[int] | None = None) -> Any:
+    references = _WORKLOAD_IDENTITY_REFERENCES.get()
+    if not (
+        references is not None
+        and isinstance(seen, _CanonicalTraversal)
+        and seen.allow_inexact
+    ):
+        return _canonical_exact(value, seen)
+    # A failed subtree must not leave references to definitions that were
+    # discarded, or class tokens that contain those references. Dictionary
+    # insertion order lets us roll back only new entries without copying the
+    # entire traversal at every node.
+    mappings = (seen.object_references, seen.object_values, seen.class_tokens)
+    sizes = tuple(len(mapping) for mapping in mappings)
+    dependency_count = seen.callable_dependency_count
+    retained_count = len(references)
+    try:
+        return _canonical_exact(value, seen)
+    except _CannotCanonicalizeExactly:
+        for mapping, size in zip(mappings, sizes):
+            while len(mapping) > size:
+                mapping.popitem()
+        seen.callable_dependency_count = dependency_count
+        del references[retained_count:]
+        identity = id(value)
+        if identity in seen.object_references:
+            return {"object_reference": seen.object_references[identity]}
+        reference = len(seen.object_references)
+        seen.object_references[identity] = reference
+        seen.object_values[identity] = value
+        # Retain opaque objects until the pending retry is consumed/discarded,
+        # preventing address reuse from authorizing a replacement object.
+        references.append(value)
+        value_type = type(value)
+        # Bypass metaclass hooks, and never stringify user-supplied metadata.
+        module = type.__dict__["__module__"].__get__(value_type)
+        name = type.__dict__["__qualname__"].__get__(value_type)
+        type_name = f"{module if type(module) is str else '<unknown>'}.{name}"
+        return {
+            "object_definition": reference,
+            "value": _InexactWorkloadToken(
+                type=type_name,
+                identity=_sha256_json([_PROCESS_NONCE, identity]),
+            ),
+        }
+
+
+def _canonical_exact(value: Any, seen: set[int] | None = None) -> Any:
     if seen is None:
         seen = _CanonicalTraversal()
     if any(
         value is unsupported
         for unsupported in _INTRINSIC_UNSUPPORTED_CALLABLE_VALUES
     ):
-        raise BackendRecommendationError(
+        raise _CannotCanonicalizeExactly(
             "identity-sensitive or nondeterministic callable cannot be "
             "canonicalized exactly"
         )
@@ -6004,7 +6194,7 @@ def _canonical(value: Any, seen: set[int] | None = None) -> Any:
             }
         }
     if isinstance(value, (bytearray, memoryview)):
-        raise BackendRecommendationError(
+        raise _CannotCanonicalizeExactly(
             "mutable buffer exporter state cannot be canonicalized exactly"
         )
     if value_type is range:
@@ -6019,12 +6209,12 @@ def _canonical(value: Any, seen: set[int] | None = None) -> Any:
         }
     if isinstance(value, Path):
         if value_type is not _ORIGINAL_CONCRETE_PATH_TYPE:
-            raise BackendRecommendationError(
+            raise _CannotCanonicalizeExactly(
                 "Path subclasses cannot be canonicalized exactly"
             )
         return {"path": str(value)}
     if isinstance(value, types.ModuleType):
-        raise BackendRecommendationError(
+        raise _CannotCanonicalizeExactly(
             "nested module state cannot be canonicalized exactly: "
             f"{value.__name__}"
         )
@@ -6176,7 +6366,7 @@ def _canonical(value: Any, seen: set[int] | None = None) -> Any:
             )
         if value_type is type(re.compile("")):
             if int(value.flags) & int(re.LOCALE):
-                raise BackendRecommendationError(
+                raise _CannotCanonicalizeExactly(
                     "locale-dependent regular expressions cannot be "
                     "canonicalized exactly"
                 )
@@ -6459,13 +6649,14 @@ def _canonical(value: Any, seen: set[int] | None = None) -> Any:
                     }
                 })
             if isinstance(value, _ORIGINAL_NUMPY_GENERIC_TYPE):
-                if (
-                    value_type not in _ORIGINAL_NUMPY_BUILTIN_SCALAR_TYPES
-                    or value_type is not value.dtype.type
-                ):
-                    raise BackendRecommendationError(
+                if value_type not in _ORIGINAL_NUMPY_BUILTIN_SCALAR_TYPES:
+                    raise _CannotCanonicalizeExactly(
                         "NumPy scalar subclasses cannot be canonicalized "
                         "exactly"
+                    )
+                if value_type is not value.dtype.type:
+                    raise BackendRecommendationError(
+                        "NumPy scalar dtype does not match its exact type"
                     )
                 dtype_token = _numpy_dtype_token(np, value.dtype, seen)
                 if value.dtype.hasobject:
@@ -6492,14 +6683,14 @@ def _canonical(value: Any, seen: set[int] | None = None) -> Any:
                     "dtype": dtype_token,
                 })
             if isinstance(value, _ORIGINAL_NUMPY_NDARRAY_TYPE):
-                raise BackendRecommendationError(
+                raise _CannotCanonicalizeExactly(
                     "ndarray subclasses cannot be canonicalized exactly"
                 )
         except ImportError:
             pass
         if isinstance(value, dict):
             if value_type is not dict:
-                raise BackendRecommendationError(
+                raise _CannotCanonicalizeExactly(
                     "dict subclasses cannot be canonicalized exactly"
                 )
             items = [
@@ -6508,7 +6699,7 @@ def _canonical(value: Any, seen: set[int] | None = None) -> Any:
             ]
             return finish({"mapping": items})
         if isinstance(value, collections.abc.Mapping):
-            raise BackendRecommendationError(
+            raise _CannotCanonicalizeExactly(
                 "mapping views and non-dict mappings cannot be "
                 "canonicalized exactly: "
                 f"{value_type.__module__}.{value_type.__qualname__}"
@@ -6528,7 +6719,7 @@ def _canonical(value: Any, seen: set[int] | None = None) -> Any:
             elif named_tuple:
                 iterator = tuple.__iter__(value)
             else:
-                raise BackendRecommendationError(
+                raise _CannotCanonicalizeExactly(
                     "sequence subclasses cannot be canonicalized exactly"
                 )
             token = {
@@ -6542,7 +6733,7 @@ def _canonical(value: Any, seen: set[int] | None = None) -> Any:
                     else _instance_state(value, seen)
                 )
                 if state is None:
-                    raise BackendRecommendationError(
+                    raise _CannotCanonicalizeExactly(
                         "sequence subclass state cannot be canonicalized exactly: "
                         f"{value_type.__module__}.{value_type.__qualname__}"
                     )
@@ -6559,7 +6750,7 @@ def _canonical(value: Any, seen: set[int] | None = None) -> Any:
             elif value_type is frozenset:
                 iterator = frozenset.__iter__(value)
             else:
-                raise BackendRecommendationError(
+                raise _CannotCanonicalizeExactly(
                     "set subclasses cannot be canonicalized exactly"
                 )
             items = [_canonical(item, seen) for item in iterator]
@@ -6572,7 +6763,7 @@ def _canonical(value: Any, seen: set[int] | None = None) -> Any:
             return finish(token)
         if isinstance(value, collections.deque):
             if value_type is not collections.deque:
-                raise BackendRecommendationError(
+                raise _CannotCanonicalizeExactly(
                     "deque subclasses cannot be canonicalized exactly"
                 )
             token = {
@@ -6584,7 +6775,7 @@ def _canonical(value: Any, seen: set[int] | None = None) -> Any:
             }
             return finish(token)
         if isinstance(value, (int, float, complex, str, bytes, bytearray, memoryview)):
-            raise BackendRecommendationError(
+            raise _CannotCanonicalizeExactly(
                 "primitive subclasses cannot be canonicalized exactly"
             )
         if isinstance(value, types.GeneratorType):
@@ -6594,7 +6785,7 @@ def _canonical(value: Any, seen: set[int] | None = None) -> Any:
                 inspect.GEN_CREATED,
                 inspect.GEN_CLOSED,
             ):
-                raise BackendRecommendationError(
+                raise _CannotCanonicalizeExactly(
                     "suspended or running generator state cannot be "
                     "canonicalized exactly"
                 )
@@ -6646,7 +6837,7 @@ def _canonical(value: Any, seen: set[int] | None = None) -> Any:
                     "iterator": f"{type(value).__module__}.{type(value).__qualname__}",
                     "state": _canonical(reduced, seen),
                 })
-            raise BackendRecommendationError(
+            raise _CannotCanonicalizeExactly(
                 "iterator type cannot be canonicalized exactly"
             )
         if callable(value):
@@ -6659,7 +6850,7 @@ def _canonical(value: Any, seen: set[int] | None = None) -> Any:
             return finish(_callable_token(value, seen))
         state = _instance_state(value, seen)
         if state is None:
-            raise BackendRecommendationError(
+            raise _CannotCanonicalizeExactly(
                 "object state cannot be canonicalized exactly: "
                 f"{value_type.__module__}.{value_type.__qualname__}"
             )
@@ -6711,10 +6902,7 @@ def _positive_grid_extent(value: Any, resolution: float) -> int:
     return max(1, int(math.ceil(numeric * resolution))) if numeric > 0 else 1
 
 
-def _global_cells(simulation: Any) -> int:
-    resolution = float(simulation.resolution)
-    if not math.isfinite(resolution) or resolution <= 0:
-        raise BackendRecommendationError("simulation resolution must be positive")
+def _cell_extents(simulation: Any) -> list[float]:
     size = simulation.cell_size
     raw_components = [
         float(getattr(size, "x", 0)),
@@ -6732,6 +6920,14 @@ def _global_cells(simulation: Any) -> int:
         extents = raw_components[:2]
     else:
         extents = [component for component in raw_components if abs(component) > 0]
+    return extents
+
+
+def _global_cells(simulation: Any) -> int:
+    resolution = float(simulation.resolution)
+    if not math.isfinite(resolution) or resolution <= 0:
+        raise BackendRecommendationError("simulation resolution must be positive")
+    extents = _cell_extents(simulation)
     if not extents:
         # A zero-volume Meep cell is a supported zero-dimensional simulation,
         # notably for run_k_points material-dispersion calculations.  It owns
@@ -7057,6 +7253,425 @@ def _compatible_device_inventory(
         return _compatible_device_inventory_unlocked(mp, owner)
 
 
+def _grid_axis_cells(simulation: Any) -> list[tuple[str, int]]:
+    """Return the gridded axes and their cell counts, as _global_cells counts them."""
+    resolution = float(simulation.resolution)
+    size = simulation.cell_size
+    named = [
+        ("x", float(getattr(size, "x", 0))),
+        ("y", float(getattr(size, "y", 0))),
+        ("z", float(getattr(size, "z", 0))),
+    ]
+    dimensions = int(simulation.dimensions)
+    if dimensions == 1:
+        selected = [named[2]]
+    elif dimensions == -2:
+        selected = [named[0], named[2]]
+    elif dimensions == 2:
+        selected = named[:2]
+    else:
+        selected = [item for item in named if abs(item[1]) > 0]
+    return [
+        (axis, _positive_grid_extent(extent, resolution))
+        for axis, extent in selected
+    ]
+
+
+def _named_media(simulation: Any) -> list[Any]:
+    """Every medium object the simulation names, each once.
+
+    Media reached only through a material function must be listed in
+    extra_materials, as Meep requires.
+    """
+    seen: set[int] = set()
+    media = []
+    pending = [getattr(simulation, "default_material", None)]
+    pending.extend(
+        getattr(item, "material", None)
+        for item in (getattr(simulation, "geometry", None) or ())
+    )
+    pending.extend(getattr(simulation, "extra_materials", None) or ())
+    while pending:
+        medium = pending.pop()
+        if medium is None or id(medium) in seen:
+            continue
+        seen.add(id(medium))
+        media.append(medium)
+        for name in ("medium1", "medium2"):
+            pending.append(getattr(medium, name, None))
+    return media
+
+
+def _susceptibility_equivalence_key(term: Any) -> tuple | None:
+    """Mirror susceptibility_equiv in src/meepgeom.cpp, ignoring sigma and id.
+
+    Defaults and flags follow py_susceptibility_to_susceptibility in
+    python/typemap_utils.cpp: the class name determines drude, presence of
+    alpha determines saturated_gyrotropy, and is_file is always false.
+    Transition equality includes its sigma_diag (src/material_data.cpp).
+    Unclassifiable terms get no key and must be counted separately.
+    """
+    def scalar(value: Any) -> float:
+        result = float(value)
+        if not math.isfinite(result):
+            raise ValueError("nonfinite susceptibility value")
+        return result
+
+    def vector(value: Any) -> tuple:
+        return tuple(scalar(getattr(value, axis)) for axis in ("x", "y", "z"))
+
+    try:
+        # The Python converter requires these, even though equivalence ignores
+        # their values. Incomplete/opaque terms must not merge by defaults.
+        vector(term.sigma_diag)
+        vector(term.sigma_offdiag)
+        transitions = []
+        populations = ()
+        if hasattr(term, "transitions"):
+            if not isinstance(term.transitions, list) or not isinstance(
+                term.initial_populations, list
+            ):
+                return None
+            for transition in term.transitions:
+                if not all(isinstance(level, numbers.Integral) for level in (
+                    transition.from_level, transition.to_level
+                )):
+                    return None
+                transitions.append((
+                    int(transition.from_level), int(transition.to_level),
+                    scalar(transition.transition_rate), scalar(transition.frequency),
+                    vector(transition.sigma_diag), scalar(transition.gamma),
+                    scalar(transition.pumping_rate),
+                ))
+            populations = tuple(scalar(value) for value in term.initial_populations)
+        return (
+            vector(term.bias) if hasattr(term, "bias") else (0.0, 0.0, 0.0),
+            *(scalar(getattr(term, name, 0.0)) for name in (
+                "frequency", "gamma", "alpha", "noise_amp"
+            )),
+            "Drude" in type(term).__name__, hasattr(term, "alpha"), False,
+            tuple(transitions), populations,
+        )
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def _susceptibility_groups(simulation: Any) -> dict[tuple, set[str]]:
+    """Merged E/H terms and the union of their nonzero offdiagonal sigma pairs."""
+    groups = {}
+    for medium in _named_media(simulation):
+        if callable(medium):
+            continue
+        for name in ("E_susceptibilities", "H_susceptibilities"):
+            terms = getattr(medium, name, None)
+            if isinstance(terms, (list, tuple)):
+                for term in terms:
+                    key = _susceptibility_equivalence_key(term)
+                    offdiagonals = groups.setdefault(
+                        (name, key if key is not None else object()), set()
+                    )
+                    for axis in ("x", "y", "z"):
+                        try:
+                            nonzero = complex(getattr(term.sigma_offdiag, axis)) != 0
+                        except (AttributeError, TypeError, ValueError, OverflowError):
+                            nonzero = True
+                        if nonzero:
+                            offdiagonals.add(axis)
+    return groups
+
+
+def _susceptibility_term_count(simulation: Any) -> int:
+    """Count merged terms, keeping E/H and unclassifiable terms separate."""
+    return len(_susceptibility_groups(simulation))
+
+
+def _is_unit_tensor(diagonal: Any, offdiagonal: Any) -> bool:
+    try:
+        return all(
+            float(getattr(diagonal, axis)) == 1.0 for axis in ("x", "y", "z")
+        ) and all(
+            complex(getattr(offdiagonal, axis)) == 0 for axis in ("x", "y", "z")
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _is_zero_vector(value: Any) -> bool:
+    try:
+        return all(float(getattr(value, axis)) == 0.0 for axis in ("x", "y", "z"))
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _has_material_input(simulation: Any) -> bool:
+    """Whether a material callback or epsilon file is configured."""
+    def configured(name: str) -> bool:
+        value = getattr(simulation, name, None)
+        return not (
+            value is None
+            or value is False
+            or (isinstance(value, str) and value == "")
+        )
+
+    return any(
+        configured(name)
+        for name in ("material_function", "epsilon_func", "epsilon_input_file")
+    )
+
+
+def _material_tensor_count(simulation: Any) -> int:
+    """Number of material tensor arrays: 0 for vacuum, 1 electric, 2 with magnetic media.
+
+    Anything that is not recognizably plain vacuum counts as a medium.
+    """
+    electric = bool(getattr(simulation, "geometry", None)) or _has_material_input(
+        simulation
+    )
+    magnetic = False
+    for medium in _named_media(simulation):
+        if (
+            not _is_unit_tensor(
+                getattr(medium, "epsilon_diag", None),
+                getattr(medium, "epsilon_offdiag", None),
+            )
+            or getattr(medium, "E_susceptibilities", None)
+            or not _is_zero_vector(getattr(medium, "D_conductivity_diag", None))
+        ):
+            electric = True
+        if (
+            not _is_unit_tensor(
+                getattr(medium, "mu_diag", None), getattr(medium, "mu_offdiag", None)
+            )
+            or getattr(medium, "H_susceptibilities", None)
+            or not _is_zero_vector(getattr(medium, "B_conductivity_diag", None))
+        ):
+            magnetic = True
+    return int(electric) + int(magnetic)
+
+
+def _two_d_families(mp: Any, simulation: Any) -> set[str]:
+    """Infer allocated 2D families, named by Hz and Ez; unknowns require both.
+
+    Only current sources count: DFT monitors do not allocate field components.
+    """
+    both = {"Hz", "Ez"}
+    if getattr(simulation, "force_all_components", False) or _has_material_input(
+        simulation
+    ):
+        return both
+    try:
+        k_point = getattr(simulation, "k_point", None)
+        if k_point is not None and k_point is not False and k_point.z != 0:
+            return both
+        for medium in _named_media(simulation):
+            if type(medium) is not mp.Medium:
+                return both
+            offdiagonals = [medium.epsilon_offdiag, medium.mu_offdiag]
+            for terms in (medium.E_susceptibilities, medium.H_susceptibilities):
+                for term in terms:
+                    if type(term) not in (
+                        mp.LorentzianSusceptibility, mp.DrudeSusceptibility
+                    ):
+                        return both
+                    offdiagonals.append(term.sigma_offdiag)
+            if any(
+                complex(getattr(value, axis)) != 0
+                for value in offdiagonals for axis in ("x", "y", "z")
+            ):
+                return both
+
+        families = set()
+        for source in getattr(simulation, "sources", None) or ():
+            if type(source) is mp.Source:
+                if source.component in (mp.Ex, mp.Ey, mp.Hz, mp.Dx, mp.Dy, mp.Bz):
+                    families.add("Hz")
+                elif source.component in (mp.Ez, mp.Hx, mp.Hy, mp.Dz, mp.Bx, mp.By):
+                    families.add("Ez")
+                else:
+                    return both
+            elif type(source) is mp.GaussianBeamSource:
+                polarization = source.beam_E0
+                if polarization.z == 0:
+                    families.add("Hz")
+                elif polarization.x == 0 and polarization.y == 0:
+                    families.add("Ez")
+                else:
+                    return both
+            else:
+                return both
+        return families or both
+    except (AttributeError, TypeError, ValueError):
+        return both
+
+
+def _absorber_cell_fraction(mp: Any, simulation: Any) -> float:
+    """Fraction of the grid inside PML or absorber layers (an upper bound)."""
+    axes = _grid_axis_cells(simulation)
+    if not axes:
+        return 0.0
+    resolution = float(simulation.resolution)
+    low = {axis: 0 for axis, _ in axes}
+    high = {axis: 0 for axis, _ in axes}
+    named_directions = {
+        "x": (getattr(mp, "X", None), getattr(mp, "R", None)),
+        "y": (getattr(mp, "Y", None),),
+        "z": (getattr(mp, "Z", None),),
+    }
+    for layer in getattr(simulation, "boundary_layers", None) or ():
+        thickness = float(getattr(layer, "thickness", 0))
+        if not math.isfinite(thickness) or thickness <= 0:
+            continue
+        cells = int(math.ceil(thickness * resolution))
+        direction = getattr(layer, "direction", mp.ALL)
+        side = getattr(layer, "side", mp.ALL)
+        matched = [
+            axis
+            for axis, _ in axes
+            if any(direction == value for value in named_directions[axis] if value is not None)
+        ]
+        if direction == mp.ALL or not matched:
+            # An unrecognized direction is counted on every axis.
+            matched = [axis for axis, _ in axes]
+        for axis in matched:
+            if side == mp.Low:
+                low[axis] += cells
+            elif side == mp.High:
+                high[axis] += cells
+            else:
+                low[axis] += cells
+                high[axis] += cells
+    total = 1
+    interior = 1
+    for axis, count in axes:
+        total *= count
+        interior *= max(0, count - low[axis] - high[axis])
+    return 1.0 - interior / total
+
+
+def _symmetry_reduction(simulation: Any) -> int:
+    """Factor by which symmetries shrink the stored grid."""
+    factor = 1
+    for symmetry in getattr(simulation, "symmetries", None) or ():
+        name = type(symmetry).__name__
+        if name in ("Mirror", "Rotate2"):
+            factor *= 2
+        elif name == "Rotate4":
+            factor *= 4
+    return factor
+
+
+def _uses_complex_fields(simulation: Any) -> bool:
+    if bool(getattr(simulation, "force_complex_fields", False)):
+        return True
+    k_point = getattr(simulation, "k_point", False)
+    # Identity tests only: a Vector3 cannot be compared with None or False.
+    if k_point is not None and k_point is not False:
+        if any(
+            abs(float(getattr(k_point, axis, 0))) > 0 for axis in ("x", "y", "z")
+        ):
+            return True
+    if int(simulation.dimensions) == -2 and float(getattr(simulation, "m", 0)) != 0:
+        return True
+    return False
+
+
+def _region_points(extent: Any, resolution: float) -> int:
+    points = 1
+    for axis in ("x", "y", "z"):
+        points *= _positive_grid_extent(getattr(extent, axis, 0), resolution)
+    return points
+
+
+def _dft_device_bytes(simulation: Any, global_cells: int) -> int:
+    """Upper bound of device memory held by the DFT monitors added so far."""
+    resolution = float(simulation.resolution)
+    total = 0
+    for monitor in getattr(simulation, "dft_objects", ()):
+        args = getattr(monitor, "args", ())
+        if not isinstance(args, (list, tuple)):
+            continue
+        name = getattr(getattr(monitor, "func", None), "__name__", "")
+        if "dft_fields" in name:
+            # add_dft_fields stores (components, where, center, size, freq, ...).
+            components = (
+                len(args[0])
+                if args and isinstance(args[0], (list, tuple))
+                else DFT_COMPONENT_BOUND
+            )
+            frequencies = 1
+            if len(args) > 4:
+                try:
+                    freq = args[4]
+                    frequencies = max(
+                        1,
+                        len(freq) if isinstance(freq, (list, tuple))
+                        else int(getattr(freq, "size", 1)),
+                    )
+                except (TypeError, ValueError):
+                    pass
+            where = args[1] if len(args) > 1 else None
+            extent = getattr(where, "size", None) if where is not None else (
+                args[3] if len(args) > 3 else None
+            )
+            # Without a volume the whole cell is stored.
+            points = (
+                _region_points(extent, resolution)
+                if hasattr(extent, "x")
+                else global_cells
+            )
+            total += points * frequencies * components * DFT_BYTES_PER_SAMPLE
+            continue
+        pending = list(args)
+        frequencies = 1
+        points = 0
+        while pending:
+            candidate = pending.pop()
+            if isinstance(candidate, (list, tuple)):
+                pending.extend(candidate)
+                continue
+            extent = getattr(candidate, "size", None)
+            if hasattr(extent, "x") and hasattr(candidate, "center"):
+                points += _region_points(extent, resolution)
+            elif extent is not None and not isinstance(candidate, (str, bytes)):
+                try:
+                    frequencies = max(frequencies, int(extent))
+                except (TypeError, ValueError):
+                    pass
+        total += points * frequencies * DFT_COMPONENT_BOUND * DFT_BYTES_PER_SAMPLE
+    return total
+
+
+def _estimated_device_bytes(mp: Any, simulation: Any, local_cells: int) -> int:
+    """Estimate the device memory one rank needs for ``local_cells`` cells."""
+    stored_cells = int(math.ceil(local_cells / _symmetry_reduction(simulation)))
+    complex_factor = COMPLEX_FIELD_FACTOR if _uses_complex_fields(simulation) else 1
+    susceptibility_bytes = sum(
+        max(
+            complex_factor * SUSCEPTIBILITY_BYTES_PER_CELL,
+            # Three P/auxiliary pairs, three diagonal sigma arrays, and two
+            # sigma arrays per offdiagonal pair, unioned across merged media.
+            complex_factor * 24 + 12 + 8 * len(offdiagonals),
+        )
+        for offdiagonals in _susceptibility_groups(simulation).values()
+    )
+    per_cell = (
+        complex_factor
+        * (
+            FIELD_BYTES_PER_CELL
+            + _absorber_cell_fraction(mp, simulation) * ABSORBER_EXTRA_BYTES_PER_CELL
+        )
+        + susceptibility_bytes
+        + _material_tensor_count(simulation) * MATERIAL_TENSOR_BYTES_PER_CELL
+    )
+    if int(simulation.dimensions) == 2 and len(_two_d_families(mp, simulation)) == 1:
+        per_cell *= TWO_D_SINGLE_FAMILY_FACTOR
+    return int(
+        math.ceil(stored_cells * per_cell)
+        + _dft_device_bytes(simulation, _global_cells(simulation))
+        + FIXED_DEVICE_BYTES
+    )
+
+
 def _selected_device_record(
     mp: Any,
     simulation: Any,
@@ -7064,8 +7679,8 @@ def _selected_device_record(
     size_eligible: bool,
     selected_backend: str,
 ) -> dict[str, Any]:
-    estimated_required_memory = (
-        local_cells * BYTES_PER_LOCAL_CELL + FIXED_DEVICE_BYTES
+    estimated_required_memory = _estimated_device_bytes(
+        mp, simulation, local_cells
     )
     record: dict[str, Any] = {
         "queried": False,
@@ -7148,7 +7763,7 @@ def _workload_record(
     operation: Any,
 ) -> dict[str, Any]:
     traversal = _CanonicalTraversal(
-        memoize_trusted_meep_dependency_graph=True
+        memoize_trusted_meep_dependency_graph=True, allow_inexact=True
     )
     traversal.native_simulation_roots.add(id(simulation))
     # Native fields state may legitimately differ by rank (for example an
@@ -7157,7 +7772,7 @@ def _workload_record(
     # workload inputs to match across ranks.
     inputs = _simulation_workload_state(simulation, include_native_state=False)
     simulation_token = _canonical(inputs, traversal)
-    simulation_class_token = _class_token(type(simulation), traversal)
+    simulation_class_token = _canonical(type(simulation), traversal)
     numpy_context_token = _numpy_ufunc_context_token(traversal)
     # Callback/default/container traversal must never fall back to the root's
     # reduced instance token. Direct closure/default bindings are accepted
@@ -7204,7 +7819,8 @@ def _policy_facts(rank_records: list[dict[str, Any]]) -> dict[str, Any]:
     )
     monitor_heavy = any(
         record["monitor_count"] >= 64
-        and record["rank_local_cells"] < 4 * MINIMUM_RANK_LOCAL_CELLS
+        and record["minimum_rank_local_cells"] is not None
+        and record["rank_local_cells"] < 4 * record["minimum_rank_local_cells"]
         for record in rank_records
     )
     devices_queried = any(
@@ -7259,6 +7875,9 @@ def _acknowledgement_scope_digest(
             "rank": record["rank"],
             "rank_local_cells": record["rank_local_cells"],
             "size_eligible": record["size_eligible"],
+            "extended_directions": record["extended_directions"],
+            "dispersive": record["dispersive"],
+            "minimum_rank_local_cells": record["minimum_rank_local_cells"],
             "expected_timesteps": record["expected_timesteps"],
             "monitor_count": record["monitor_count"],
             "monitor_frequency_count": record["monitor_frequency_count"],
@@ -7288,9 +7907,66 @@ def _acknowledgement_scope_digest(
     )
 
 
-def _acknowledgement_scope_cache_enabled() -> bool:
-    """Return whether an accepted policy class may be reused in this process."""
-    return os.environ.get("MEEP_GPU_DISABLE_BACKEND_ACK_SCOPE_CACHE") is None
+def _acknowledgement_class_digest(
+    selected: str, recommended: str, reason_class: str, topology_digest: str,
+    rank_records: list[dict[str, Any]],
+) -> str:
+    """Bind process reuse to the policy class, independently of workload size."""
+    return _sha256_json(
+        {
+            "schema": "gpmeep-backend-ack-class-v1",
+            "selected_backend": selected,
+            "recommended_backend": recommended,
+            "reason_class": reason_class,
+            "recommendation_policy_version": POLICY_VERSION,
+            "mpi_topology_digest": topology_digest,
+            "threshold_rows": [
+                [record["extended_directions"], record["dispersive"],
+                 record["minimum_rank_local_cells"]]
+                for record in rank_records
+            ],
+        }
+    )
+
+
+def _crossover_row_message(telemetry: dict[str, Any]) -> str:
+    if telemetry["reason_class"] != "hardware_crossover":
+        return ""
+    medium = "dispersive" if telemetry["dispersive"] else "non-dispersive"
+    threshold = telemetry["minimum_rank_local_cells"]
+    row = f"{telemetry['extended_directions']}D, {medium}: "
+    if threshold is None:
+        return row + "CUDA is not recommended at any size; "
+    cells = ", ".join(f"{value:,}" for value in telemetry["rank_local_cells"])
+    return row + f"threshold {threshold:,} cells per rank; this run has {cells}; "
+
+
+def _accept_environment_mismatch(telemetry: dict[str, Any], class_digest: str) -> None:
+    """Record warning-mode acceptance and warn once per process-local class."""
+    default_mode = telemetry["policy_environment"]["MEEP_GPU_BACKEND_MISMATCH"] is None
+    reason = (
+        "MEEP_GPU_BACKEND_MISMATCH unset (default warn)"
+        if default_mode
+        else "MEEP_GPU_BACKEND_MISMATCH=warn"
+    )
+    telemetry.update(
+        acknowledgement=True,
+        acknowledgement_scope="environment",
+        acknowledgement_reason=reason,
+        acknowledgement_reused=False,
+    )
+    if class_digest not in _WARNED_BACKEND_MISMATCH_CLASSES:
+        warnings.warn(
+            "gpmeep backend recommendation mismatch: selected "
+            f"{telemetry['selected_backend']!r}, recommended "
+            f"{telemetry['recommended_backend']!r} "
+            f"({telemetry['reason_class']}); "
+            f"{_crossover_row_message(telemetry)}{reason} accepted it. "
+            "Set MEEP_GPU_BACKEND_MISMATCH=error to stop and require acknowledgement.",
+            BackendRecommendationWarning,
+            stacklevel=3,
+        )
+        _WARNED_BACKEND_MISMATCH_CLASSES.add(class_digest)
 
 
 def _validated_acknowledged_policy_scopes() -> list[tuple[Any, dict[str, Any]]]:
@@ -7524,6 +8200,7 @@ def _validate_pending_record(pending: Any) -> dict[str, Any]:
         "stable_key",
         "native_fields_owner",
         "native_structure_owner",
+        "workload_identity_references",
         "run_nonce",
         "challenge",
         "reason",
@@ -7562,6 +8239,7 @@ def _validate_pending_record(pending: Any) -> dict[str, Any]:
         or type(pending["reason"]) is not str
         or pending["reuse_scope"] not in {"simulation", "process"}
         or type(pending["telemetry"]) is not dict
+        or type(pending["workload_identity_references"]) is not list
     ):
         raise BackendRecommendationError(
             "backend acknowledgement pending values are malformed"
@@ -7581,13 +8259,15 @@ def guard_run(
 ) -> dict[str, Any]:
     """Guard an explicit backend before initialization mutates simulation state.
 
-    The first mismatch is bound to the exact workload and must be acknowledged
-    on an unchanged retry. The default acknowledgement is reusable only by that
-    Simulation object. A caller may separately choose process scope when one
-    deliberate decision should cover a batch of Simulation objects with the
-    same policy class. Neither form ever changes the selected backend.
+    By default mismatches proceed with one Python warning per class per process.
+    MEEP_GPU_BACKEND_MISMATCH=warn explicitly selects the same behaviour;
+    error requires acknowledgement on an unchanged exact retry.
+    Simulation scope reuses only that object's unchanged policy
+    inputs. Process scope covers the same backend pair, reason class, policy
+    version and MPI topology regardless of workload or Simulation object.
+    Environment defects remain non-acknowledgeable. No option changes backend.
     """
-    global _LAST_TELEMETRY
+    global _LAST_TELEMETRY, _WARNED_INEXACT_MPI_WORKLOAD
     _ensure_process_local_state()
     with _LOCK:
         try:
@@ -7607,6 +8287,19 @@ def guard_run(
             # preflight failure, never a late asymmetric return or exception.
             _validated_acknowledged_policy_scopes()
             _validated_acknowledged_process_policy_scopes()
+            policy_environment = {
+                name: os.environ.get(name) for name in _POLICY_ENVIRONMENT_NAMES
+            }
+            mismatch_mode = policy_environment["MEEP_GPU_BACKEND_MISMATCH"]
+            # Keep raw-setting agreement across ranks even though unset and
+            # explicit warn take the same execution path.
+            mismatch_mode_explicit = mismatch_mode is not None
+            if not mismatch_mode_explicit:
+                mismatch_mode = "warn"
+            if mismatch_mode not in ("error", "warn"):
+                raise BackendRecommendationError(
+                    "MEEP_GPU_BACKEND_MISMATCH must be unset, 'error', or 'warn'"
+                )
             existing = _PENDING_BY_SIMULATION.get(simulation)
             if existing is not None:
                 existing = _validate_pending_record(existing)
@@ -7639,14 +8332,25 @@ def guard_run(
             ranks = int(mp.count_processors())
             if ranks <= 0:
                 raise BackendRecommendationError("MPI communicator has no ranks")
-            local_cells = int(math.ceil(global_cells / ranks))
+            unreduced_local_cells = int(math.ceil(global_cells / ranks))
+            local_cells = int(math.ceil(
+                global_cells / _symmetry_reduction(simulation) / ranks
+            ))
+            extended_directions = len(_cell_extents(simulation))
+            dispersive = bool(_susceptibility_groups(simulation))
+            minimum_rank_local_cells = MINIMUM_RANK_LOCAL_CELLS[
+                extended_directions, dispersive
+            ]
             run_length = _run_length(simulation, until, until_after_sources)
             monitor_count = len(getattr(simulation, "dft_objects", ()))
             frequency_count = _monitor_frequency_count(simulation)
             source_count = len(getattr(simulation, "sources", ()))
-            size_eligible = local_cells >= MINIMUM_RANK_LOCAL_CELLS
+            size_eligible = (
+                minimum_rank_local_cells is not None
+                and local_cells >= minimum_rank_local_cells
+            )
             device = _selected_device_record(
-                mp, simulation, local_cells, size_eligible, selected
+                mp, simulation, unreduced_local_cells, size_eligible, selected
             )
             local_rank = int(mp.my_rank())
             topology_local = {
@@ -7665,6 +8369,9 @@ def guard_run(
                 "selected_backend": selected,
                 "rank_local_cells": local_cells,
                 "size_eligible": size_eligible,
+                "extended_directions": extended_directions,
+                "dispersive": dispersive,
+                "minimum_rank_local_cells": minimum_rank_local_cells,
                 "expected_timesteps": run_length["expected_timesteps"],
                 "monitor_count": monitor_count,
                 "monitor_frequency_count": frequency_count,
@@ -7706,6 +8413,11 @@ def guard_run(
             raise BackendRecommendationError(
                 "distributed gpmeep backend selections differ across MPI ranks"
             )
+        for key in ("extended_directions", "dispersive", "minimum_rank_local_cells"):
+            if len({record[key] for record in rank_records}) != 1:
+                raise BackendRecommendationError(
+                    f"distributed gpmeep {key} differs across MPI ranks"
+                )
         selected = str(rank_records[0]["selected_backend"])
         topology_digest = _sha256_json(
             [record["topology"] for record in rank_records]
@@ -7719,7 +8431,12 @@ def guard_run(
             confidence,
             topology_digest,
         )
-        scope_cache_enabled = _acknowledgement_scope_cache_enabled()
+        class_digest = _acknowledgement_class_digest(
+            selected, recommended, reason_class, topology_digest, rank_records
+        )
+        scope_cache_enabled = (
+            policy_environment["MEEP_GPU_DISABLE_BACKEND_ACK_SCOPE_CACHE"] is None
+        )
         expected_steps = run_length["expected_timesteps"]
         estimated_launches = (
             None
@@ -7735,6 +8452,9 @@ def guard_run(
             "rank_local_cells": [
                 record["rank_local_cells"] for record in rank_records
             ],
+            "extended_directions": extended_directions,
+            "dispersive": dispersive,
+            "minimum_rank_local_cells": minimum_rank_local_cells,
             "run_length": run_length,
             "kernel_launch_count": estimated_launches,
             "transfer_bytes": sum(
@@ -7750,13 +8470,17 @@ def guard_run(
             "acknowledgement_allowed": reason_class != "environment",
             "acknowledgement_reason": "",
             "acknowledgement_reused": False,
+            "acknowledgement_reused_by_class": False,
             "acknowledgement_scope": "",
             "acknowledgement_origin_cohort_digest": "",
             "acknowledgement_scope_cache_enabled": scope_cache_enabled,
             "acknowledgement_scope_digest": scope_digest,
             "workload_fingerprint_evaluated": False,
+            "workload_fingerprint_exact": False,
+            "workload_fingerprint_non_exact_types": [],
             "workload_fingerprint": "",
             "recommendation_policy_version": POLICY_VERSION,
+            "policy_environment": policy_environment,
             "mpi_topology_digest": topology_digest,
             "native_state_digest": "",
             "process_nonce": "",
@@ -7774,6 +8498,8 @@ def guard_run(
                     "recommendation_confidence": confidence,
                     "scope_digest": scope_digest,
                     "scope_cache_enabled": scope_cache_enabled,
+                    "mismatch_mode": mismatch_mode,
+                    "mismatch_mode_explicit": mismatch_mode_explicit,
                     "pending_present": exact_retry_pending,
                 },
             )
@@ -7784,6 +8510,8 @@ def guard_run(
                 "recommendation_confidence",
                 "scope_digest",
                 "scope_cache_enabled",
+                "mismatch_mode",
+                "mismatch_mode_explicit",
                 "pending_present",
             }
             if any(
@@ -7795,6 +8523,12 @@ def guard_run(
                 or record["recommendation_confidence"] not in {"medium", "high"}
                 or not _is_lower_sha256(record["scope_digest"])
                 or type(record["scope_cache_enabled"]) is not bool
+                or record["mismatch_mode"] not in ("error", "warn")
+                or type(record["mismatch_mode_explicit"]) is not bool
+                or (
+                    not record["mismatch_mode_explicit"]
+                    and record["mismatch_mode"] != "warn"
+                )
                 or type(record["pending_present"]) is not bool
                 for record in control_records
             ):
@@ -7802,6 +8536,15 @@ def guard_run(
                     "backend acknowledgement control record is malformed"
                 )
             if any(record != control_records[0] for record in control_records):
+                if len(
+                    {
+                        (record["mismatch_mode"], record["mismatch_mode_explicit"])
+                        for record in control_records
+                    }
+                ) != 1:
+                    raise BackendRecommendationError(
+                        "MEEP_GPU_BACKEND_MISMATCH differs across MPI ranks"
+                    )
                 if len(
                     {
                         record["scope_cache_enabled"]
@@ -7848,17 +8591,25 @@ def guard_run(
 
         deferred_mpi_reuse: dict[str, str] | None = None
 
+        if selected != recommended and mismatch_mode == "warn" and ranks == 1:
+            _accept_environment_mismatch(telemetry, class_digest)
+            if existing:
+                _remove_pending(simulation, existing)
+            simulation._gpmeep_last_backend_recommendation = dict(telemetry)
+            _LAST_TELEMETRY = dict(telemetry)
+            return telemetry
+
         # An explicitly acknowledged exact challenge takes precedence over a
         # scope already owned by this Simulation. It must still prove that its
         # own immediate retry is unchanged before the scope cache is consulted.
-        if selected != recommended:
+        if selected != recommended and mismatch_mode != "warn":
             if scope_cache_enabled and not exact_retry_pending:
                 try:
                     cached = _acknowledged_policy_scope(simulation, scope_digest)
                     reuse_scope = "simulation"
                     if cached is None:
                         cached = _ACKNOWLEDGED_PROCESS_POLICY_SCOPES.get(
-                            scope_digest
+                            class_digest
                         )
                         reuse_scope = "process"
                     if cached is not None and (
@@ -7999,6 +8750,9 @@ def guard_run(
                             acknowledgement_reason
                         )
                         telemetry["acknowledgement_scope"] = reuse_scope
+                        telemetry["acknowledgement_reused_by_class"] = (
+                            reuse_scope == "process"
+                        )
                         telemetry["acknowledgement_origin_cohort_digest"] = (
                             origin_cohort_digest
                         )
@@ -8018,20 +8772,34 @@ def guard_run(
         fuse_fresh_matching = (
             ranks > 1 and selected == recommended and not exact_retry_pending
         )
+        workload_identity_references: list[Any] = []
+        identity_context = _WORKLOAD_IDENTITY_REFERENCES.set(
+            workload_identity_references
+        )
         try:
-            workload_fingerprint = _sha256_json(
-                _workload_record(
-                    simulation,
-                    until,
-                    until_after_sources,
-                    step_functions,
-                    operation,
-                )
+            workload = _workload_record(
+                simulation,
+                until,
+                until_after_sources,
+                step_functions,
+                operation,
+            )
+            # Bind the calibrated row even if the table is edited between a
+            # pending challenge and its retry without changing the workload.
+            workload["threshold_row"] = {
+                "extended_directions": extended_directions,
+                "dispersive": dispersive,
+                "minimum_rank_local_cells": minimum_rank_local_cells,
+            }
+            workload_fingerprint = _sha256_json(workload)
+            non_exact_parts: list[dict[str, Any]] = []
+            shared_fingerprint = _sha256_json(
+                _workload_exact_projection(workload, ("workload",), non_exact_parts)
             )
             exact_meep_simulation = _is_exact_trusted_meep_type(
                 simulation, "meep.simulation", "Simulation"
             )
-            native_state_fingerprint = _sha256_json(
+            native_state = (
                 _native_simulation_state(simulation)
                 if exact_meep_simulation
                 else {
@@ -8039,12 +8807,19 @@ def guard_run(
                     "not_meep": True,
                 }
             )
+            native_state_fingerprint = _sha256_json(native_state)
+            _workload_exact_projection(native_state, ("native",), non_exact_parts)
             exact_local = {
                 "ok": True,
                 "active_size": ranks,
                 "rank": local_rank,
                 "workload_fingerprint": workload_fingerprint,
                 "native_state_fingerprint": native_state_fingerprint,
+                "workload_shared_fingerprint": shared_fingerprint,
+                # Full paths may be large; compare their digest within the
+                # existing bounded collective record transport.
+                "workload_non_exact_parts": _sha256_json(non_exact_parts),
+                "workload_fingerprint_exact": not non_exact_parts,
             }
             if fuse_fresh_matching:
                 run_nonce_proposal = secrets.token_hex(32)
@@ -8061,6 +8836,8 @@ def guard_run(
                 )
         except Exception as error:
             exact_local = _preflight_failure_record(error)
+        finally:
+            _WORKLOAD_IDENTITY_REFERENCES.reset(identity_context)
         exact_records = _collective_records(mp, exact_local, verify_count=False)
         failed_exact = [
             (rank, record)
@@ -8085,15 +8862,32 @@ def guard_run(
             raise BackendRecommendationError(
                 "distributed gpmeep exact preflight rank inventory is inconsistent"
             )
+        if any(
+            record["workload_non_exact_parts"]
+            != exact_records[0]["workload_non_exact_parts"]
+            or record["workload_fingerprint_exact"]
+            != exact_records[0]["workload_fingerprint_exact"]
+            for record in exact_records
+        ):
+            raise BackendRecommendationError(
+                "distributed gpmeep non-exact workload parts differ across MPI ranks"
+            )
+        fingerprint_exact = exact_records[0]["workload_fingerprint_exact"]
         fingerprints = {
-            record["workload_fingerprint"] for record in exact_records
+            record[
+                "workload_fingerprint" if fingerprint_exact
+                else "workload_shared_fingerprint"
+            ] for record in exact_records
         }
         if len(fingerprints) != 1:
             raise BackendRecommendationError(
                 "distributed gpmeep workload fingerprints differ across MPI ranks"
             )
-        workload_fingerprint = str(
-            exact_records[local_rank]["workload_fingerprint"]
+        workload_fingerprint = (
+            str(exact_records[local_rank]["workload_fingerprint"])
+            if fingerprint_exact else _sha256_json(
+                [record["workload_fingerprint"] for record in exact_records]
+            )
         )
         native_state_digest = _sha256_json(
             [record["native_state_fingerprint"] for record in exact_records]
@@ -8103,6 +8897,8 @@ def guard_run(
                 set(record) != {
                     "ok", "active_size", "rank", "workload_fingerprint",
                     "native_state_fingerprint", "process_nonce", "run_nonce_proposal",
+                    "workload_shared_fingerprint", "workload_non_exact_parts",
+                    "workload_fingerprint_exact",
                 }
                 or not _is_lower_sha256(record["process_nonce"])
                 or not _is_lower_sha256(record["run_nonce_proposal"])
@@ -8184,6 +8980,10 @@ def guard_run(
             {
                 "workload_fingerprint_evaluated": True,
                 "workload_fingerprint": workload_fingerprint,
+                "workload_fingerprint_exact": fingerprint_exact,
+                "workload_fingerprint_non_exact_types": sorted({
+                    part["type"] for part in non_exact_parts
+                })[:8],
                 "native_state_digest": native_state_digest,
                 "process_nonce": process_nonce,
                 "run_nonce": run_nonce,
@@ -8191,7 +8991,25 @@ def guard_run(
             }
         )
 
+        if ranks > 1 and not fingerprint_exact and not _WARNED_INEXACT_MPI_WORKLOAD:
+            warnings.warn(
+                "gpmeep workload fingerprint is not exact: rank consistency of "
+                "non-canonical callables and other opaque state cannot be verified; "
+                "only exact state and non-exact positions/types were compared",
+                BackendRecommendationWarning,
+                stacklevel=2,
+            )
+            _WARNED_INEXACT_MPI_WORKLOAD = True
+
         if selected == recommended:
+            if existing:
+                _remove_pending(simulation, existing)
+            simulation._gpmeep_last_backend_recommendation = dict(telemetry)
+            _LAST_TELEMETRY = dict(telemetry)
+            return telemetry
+
+        if mismatch_mode == "warn":
+            _accept_environment_mismatch(telemetry, class_digest)
             if existing:
                 _remove_pending(simulation, existing)
             simulation._gpmeep_last_backend_recommendation = dict(telemetry)
@@ -8207,6 +9025,9 @@ def guard_run(
                 "reason"
             ]
             telemetry["acknowledgement_scope"] = deferred_mpi_reuse["scope"]
+            telemetry["acknowledgement_reused_by_class"] = (
+                deferred_mpi_reuse["scope"] == "process"
+            )
             telemetry["acknowledgement_origin_cohort_digest"] = (
                 deferred_mpi_reuse["origin_cohort_digest"]
             )
@@ -8256,7 +9077,7 @@ def guard_run(
             if scope_cache_enabled:
                 if reuse_scope == "process":
                     _remember_acknowledged_process_policy_scope(
-                        scope_digest, acknowledgement_reason, challenge
+                        class_digest, acknowledgement_reason, challenge
                     )
                 else:
                     _remember_acknowledged_policy_scope(
@@ -8278,6 +9099,7 @@ def guard_run(
             # challenge because they differ across MPI ranks.
             "native_fields_owner": native_fields_owner,
             "native_structure_owner": native_structure_owner,
+            "workload_identity_references": workload_identity_references,
             "run_nonce": run_nonce,
             "challenge": challenge,
             "reason": existing.get("reason", "") if existing else "",
@@ -8300,13 +9122,16 @@ def guard_run(
         raise BackendRecommendationMismatch(
             "gpmeep backend recommendation mismatch: selected "
             f"{selected!r}, recommended {recommended!r} ({reason_class}, "
-            f"confidence={confidence}). No backend was changed. To proceed with "
-            "this exact retry and remember the same policy class for this "
+            f"confidence={confidence}). {_crossover_row_message(telemetry)}"
+            "No backend was changed. To proceed with "
+            "this exact retry and remember the same policy inputs for this "
             "Simulation object in this process, call "
             f"mp.gpu.acknowledge_backend_mismatch({challenge!r}, "
-            "reason='at least 8 UTF-8 bytes'). For an explicitly accepted "
-            "batch of equivalent policy decisions, pass scope='process'. "
-            "Then repeat Simulation.run.",
+            "reason='at least 8 UTF-8 bytes'), then repeat Simulation.run. "
+            "Pass scope='process' to cover this policy class across workloads "
+            "and Simulation objects in this process. "
+            "Set MEEP_GPU_BACKEND_MISMATCH=warn to accept mismatches with a "
+            "warning once per policy class.",
             challenge,
             telemetry,
         )
@@ -8364,6 +9189,7 @@ def _reset_for_testing() -> None:
     global _ACKNOWLEDGED_POLICY_SCOPE_SEQUENCE
     global _ACKNOWLEDGED_PROCESS_POLICY_SCOPE_SEQUENCE, _LAST_TELEMETRY
     global _DEVICE_INVENTORY_CACHE
+    global _WARNED_INEXACT_MPI_WORKLOAD
     with _LOCK:
         _PENDING_BY_SIMULATION.clear()
         _PENDING_BY_CHALLENGE.clear()
@@ -8371,6 +9197,8 @@ def _reset_for_testing() -> None:
         _CONSUMED_RUN_NONCES.clear()
         _ACKNOWLEDGED_POLICY_SCOPES.clear()
         _ACKNOWLEDGED_PROCESS_POLICY_SCOPES.clear()
+        _WARNED_BACKEND_MISMATCH_CLASSES.clear()
+        _WARNED_INEXACT_MPI_WORKLOAD = False
         _ACKNOWLEDGED_POLICY_SCOPE_SEQUENCE = 0
         _ACKNOWLEDGED_PROCESS_POLICY_SCOPE_SEQUENCE = 0
         _LAST_TELEMETRY = None

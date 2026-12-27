@@ -28,6 +28,13 @@ def telemetry(
         "reason_class": "hardware_crossover",
         "recommendation_confidence": "high",
         "rank_local_cells": [600000] * ranks,
+        "extended_directions": 2,
+        "dispersive": False,
+        "minimum_rank_local_cells": 786432,
+        "policy_environment": {"MEEP_GPU_BACKEND_MISMATCH": "error"},
+        "acknowledgement_reused_by_class": False,
+        "workload_fingerprint_exact": False,
+        "workload_fingerprint_non_exact_types": [],
         "run_length": {
             "kind": "until",
             "numeric_duration": 20.0,

@@ -42,6 +42,6 @@ media hashes for review.
 text rendered inside a picture, judge whether prose reveals private facts, or
 interpret arbitrary encoded executable content. Independent documentation and
 media review, fresh remote-ref inspection, complete numerical/performance and
-portability qualification, the final exact-package receipt, and an independent
+portability qualification, the final exact-package receipt, and a separate
 publication audit remain mandatory. Do not upload this private inspection
 report automatically: it may inventory private evidence or rejected paths.

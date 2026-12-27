@@ -37,7 +37,7 @@ def policy(condition: str, pixels: int, ranks: int) -> dict[str, int]:
         if mode == "automatic":
             if prefix == "curl":
                 value[f"{prefix}_automatic_checks"] = 10 * ranks
-                if pixels == 32:
+                if pixels in {32, 128}:
                     value[f"{prefix}_automatic_selected"] = 10 * ranks
                     value[f"{prefix}_batched_operations"] = 80 * ranks
                 else:
@@ -276,8 +276,20 @@ class StrictParsingTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "exactly one"):
             BENCHMARK.validate_sample("automatic", configuration(), duplicate)
 
+    def test_production_default_medium_grid_curl_must_select(self) -> None:
+        for ranks in (1, 2):
+            counters = policy("automatic", 128, ranks)
+            counters["curl_automatic_rejected"] = counters["curl_automatic_checks"]
+            counters["curl_unbatched_operations"] = counters["curl_batched_operations"]
+            counters["curl_automatic_selected"] = 0
+            counters["curl_batched_operations"] = 0
+            with self.subTest(ranks=ranks), self.assertRaisesRegex(
+                RuntimeError, "launch-bound curl policy selected no batches"
+            ):
+                BENCHMARK.validate_policy("automatic", 128, ranks, counters)
+
     def test_production_default_large_grid_curl_must_reject_consistently(self) -> None:
-        base = policy("automatic", 128, 1)
+        base = policy("automatic", 256, 1)
         invalid = []
         for field, value in (
             ("curl_automatic_checks", 0),
@@ -294,7 +306,7 @@ class StrictParsingTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(
                 RuntimeError, "automatic curl|large-grid curl"
             ):
-                BENCHMARK.validate_policy("automatic", 128, 1, counters)
+                BENCHMARK.validate_policy("automatic", 256, 1, counters)
 
     def test_automatic_eh_accounting_fails_closed(self) -> None:
         invalid = []
@@ -318,7 +330,7 @@ class StrictParsingTests(unittest.TestCase):
                     RuntimeError, "accounting|unbatched operations"
                 ):
                     BENCHMARK.validate_policy(
-                        "automatic", 256, 2, counters
+                        "automatic", 128, 1, counters
                     )
 
     def test_wrong_policy_mode_and_unknown_marker_are_rejected(self) -> None:

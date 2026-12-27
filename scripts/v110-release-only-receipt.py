@@ -485,7 +485,7 @@ def verify_dependabot_suppression(repo: pathlib.Path, tree_oid: str) -> dict[str
     # to approximate with regular expressions.  This release-specific mirror
     # therefore accepts only the reviewed policy bytes already present in the
     # measured v1.1.0 source tree.  Any semantic or comment change requires a
-    # new independent review and a new pinned digest.
+    # new external review and a new pinned digest.
     _require(
         _sha256_bytes(payload) == DEPENDABOT_POLICY_SHA256,
         "Dependabot policy bytes differ from the reviewed canonical policy",
@@ -2448,7 +2448,7 @@ def validate_target_history_attestation(value: Mapping[str, Any]) -> dict[str, A
         _require(not refs and not prior, "empty target history contains prior releases")
     else:
         _require(bool(prior), "audited prior target has no per-tag release authorities")
-    external = _exact(retained["external_audit"], {"name", "size_bytes", "sha256", "audit_id"}, "target history independent audit")
+    external = _exact(retained["external_audit"], {"name", "size_bytes", "sha256", "audit_id"}, "target history external audit")
     _require(isinstance(external["name"], str) and SAFE_NAME.fullmatch(external["name"]), "target history audit name differs")
     _positive_int(external["size_bytes"], "target history audit size")
     _hex64(external["sha256"], "target history audit digest")
@@ -2788,7 +2788,7 @@ def create_target_preflight(
         audit["target_repository"] == {
             "slug": repository["full_name"], "id": repository["id"], "node_id": repository["node_id"]
         },
-        "target preflight independent audit repository differs",
+        "target preflight external audit repository differs",
     )
     _require(
         audit["organization_access"] == {
@@ -2798,11 +2798,11 @@ def create_target_preflight(
             "default_repository_permission": organization["default_repository_permission"],
             "all_members_can_read": True,
         },
-        "target preflight independent audit organization authority differs",
+        "target preflight external audit organization authority differs",
     )
     _require(
         history["external_audit"] == {key: audit_record[key] for key in ("name", "size_bytes", "sha256", "audit_id")},
-        "target history and preflight independent audits differ",
+        "target history and preflight external audits differ",
     )
     preflight = {
         "schema": TARGET_PREFLIGHT_SCHEMA,
@@ -3605,9 +3605,9 @@ def verify_published_repository(
     non_notice = [line for line in findings.splitlines() if not line.startswith("notice: HEAD points to an unborn branch")]
     _require(not non_notice, "published repository has unreachable or hidden objects")
     audit_record_value = retained_receipt["target"]["external_mirror_audit"]
-    audit_path = _regular_file(pathlib.Path(asset_directory) / audit_record_value["name"], "published independent audit")
-    _require(external_audit_record(audit_path, trusted_external_audit_sha256) == audit_record_value, "published independent audit bytes differ")
-    audit = validate_external_mirror_audit(_load_json(audit_path, "published independent audit"))
+    audit_path = _regular_file(pathlib.Path(asset_directory) / audit_record_value["name"], "published external audit")
+    _require(external_audit_record(audit_path, trusted_external_audit_sha256) == audit_record_value, "published external audit bytes differ")
+    audit = validate_external_mirror_audit(_load_json(audit_path, "published external audit"))
     verify_audited_implementation(audit)
     baseline_ref_records = [
         {"object_id": item["tag_object"], "ref": f"refs/tags/{item['tag']}"}
@@ -3631,12 +3631,12 @@ def verify_published_repository(
         }
         and audit["organization_access"] == retained_receipt["target"]["organization_access"]
         and audit["source_verifier_sha256"] == source["verification"]["verifier_sha256"],
-        "published independent audit semantic authority differs",
+        "published external audit semantic authority differs",
     )
     _require(
         audit["target_history"]["advertised_refs_sha256"] == _canonical_sha256(baseline_ref_records)
         and history["external_audit"] == {key: audit_record_value[key] for key in ("name", "size_bytes", "sha256", "audit_id")},
-        "published independent audit baseline ref authority differs",
+        "published external audit baseline ref authority differs",
     )
     result: dict[str, Any] = {
         "state": "PUBLISHED_RELEASE_ONLY_VERIFIED",
@@ -4294,13 +4294,13 @@ def create_publication_terminal(
     _require(
         retained_receipt["target"]["external_mirror_audit"]["sha256"] == trusted_audit_digest
         and retained_intent["trusted_external_audit_sha256"] == trusted_audit_digest,
-        "terminal trusted independent audit authority differs",
+        "terminal trusted external audit authority differs",
     )
     audit_path = pathlib.Path(retained_intent["files"]["external_audit"]["path"])
     _require(
         _intent_file(audit_path, "terminal independent mirror audit")
         == retained_intent["files"]["external_audit"],
-        "terminal independent audit bytes differ from run intent",
+        "terminal external audit bytes differ from run intent",
     )
     audit = validate_external_mirror_audit(_load_json(audit_path, "terminal independent mirror audit"))
     _require(
@@ -4308,7 +4308,7 @@ def create_publication_terminal(
             "version": AUDITED_GITHUB_CLI_VERSION,
             "sha256": AUDITED_GITHUB_CLI_SHA256,
         },
-        "terminal independent audit does not approve the fixed GitHub CLI",
+        "terminal external audit does not approve the fixed GitHub CLI",
     )
     _require(
         retained_intent["repository"] == TARGET_REPOSITORY
@@ -4526,7 +4526,7 @@ def validate_publication_terminal(value: Mapping[str, Any]) -> dict[str, Any]:
     _hex40(retained["source_commit"], "terminal source commit")
     _hex40(retained["snapshot_commit"], "terminal snapshot commit")
     _hex64(retained["tag_attestation_id"], "terminal tag attestation identity")
-    _hex64(retained["trusted_external_audit_sha256"], "terminal trusted independent audit digest")
+    _hex64(retained["trusted_external_audit_sha256"], "terminal trusted external audit digest")
     run = _exact(
         retained["run_intent"],
         {"intent_id", "mode", "remote_url", "gh_sha256", "gh_capabilities_sha256"},

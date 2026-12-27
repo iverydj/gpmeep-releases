@@ -2,7 +2,7 @@
 """Sealed A/B/C benchmark for production-safe CUDA phase batching.
 
 The production condition (historically named ``automatic`` in the evidence
-schema) leaves both controls unset: curl uses a conservative whole-phase
+schema) leaves both controls unset: curl uses a blocks-per-saved-launch
 topology policy while E/H uses its per-operation topology policy. The two
 controls hold E/H automatic and change curl alone: ``curl-disabled`` disables
 curl collection and ``curl-forced`` forces it. Source batching is held forced
@@ -535,11 +535,11 @@ def validate_policy(
                     "unbatched operations"
                 )
             if prefix == "curl":
-                if pixels == 32 and (selected <= 0 or batched <= 0):
+                if pixels in {32, 128} and (selected <= 0 or batched <= 0):
                     raise RuntimeError(
                         "representative launch-bound curl policy selected no batches"
                     )
-                if pixels in {128, 256} and (
+                if pixels == 256 and (
                     selected != 0
                     or batched != 0
                     or rejected <= 0
@@ -1061,7 +1061,7 @@ def render_markdown(summary: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "The production-default lane applies separate topology-aware policies to curl and E/H. E/H remains automatic in all three lanes, so automatic versus curl-disabled isolates only the new curl policy. These 128³/256³ stress grids must reject fused curl while still measuring its collection overhead; smaller launch-bound production phases may select it. `curl-disabled/auto > 1` means that production curl selection is faster than ordinary per-operation curl launches. All timings are the worker's synchronized maximum rank time.",
+            "The production-default lane applies separate topology-aware policies to curl and E/H. E/H remains automatic in all three lanes, so automatic versus curl-disabled isolates only the new curl policy. The 32³/128³ grids must select fused curl and the 256³ grid must reject it while still measuring its collection overhead. `curl-disabled/auto > 1` means that production curl selection is faster than ordinary per-operation curl launches. All timings are the worker's synchronized maximum rank time.",
             "",
         ]
     )
@@ -1333,7 +1333,7 @@ def run_authoritative(args: argparse.Namespace) -> int:
     )
     protocol = {
         "schema_version": 1,
-        "protocol_id": "m25-production-safe-phase-batch-authoritative-v3",
+        "protocol_id": "m25-production-safe-phase-batch-authoritative-v4",
         "created_at_utc": BASE.utc_now(),
         "receipt_id": receipt["receipt_id"],
         "artifact_set_id": receipt.get("artifact_set_id"),
@@ -1346,9 +1346,8 @@ def run_authoritative(args: argparse.Namespace) -> int:
             "all_sizes_maximum_median_paired_automatic_over_curl_forced": MAXIMUM_AUTOMATIC_OVER_CURL_FORCED,
             "production_curl_batching": {
                 "mode": "topology-aware-automatic",
-                "minimum_operations": 4,
-                "maximum_phase_blocks_per_sm": 24,
-                "maximum_operation_blocks_per_sm": 12,
+                "minimum_operations": 3,
+                "maximum_blocks_per_saved_launch": 1100,
             },
             "production_update_eh_batching": "topology-aware-automatic",
             "physical_observables": "exact-within-configuration",

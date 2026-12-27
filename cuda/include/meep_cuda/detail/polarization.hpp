@@ -53,7 +53,55 @@ struct lorentzian_coefficients_fp32 {
   float gamma_previous;
   float omega_dt_squared;
   float omega_dt_squared_denominator;
+  // Increment-state coefficients; previous-P updates use the four fields above.
+  float kappa = 0;
+  float cp = 0;
+  float ce = 0;
 };
+
+template <typename T> struct lorentzian_increment_coefficients {
+  T kappa, cp, ce;
+};
+
+template <typename T>
+inline lorentzian_increment_coefficients<T>
+make_lorentzian_increment_coefficients(double omega_0, double gamma,
+                                       double dt, bool drude) {
+  // Form the small damping decrement in double, without subtracting from one.
+  // Round each complete coefficient once; separately rounded inverse/previous
+  // factors otherwise give damping an absolute FP32 error that grows as 1/dt.
+  const double pi = 3.141592653589793238462643383279502884;
+  const double g = pi * gamma * dt;
+  const double omega_dt = 2 * pi * omega_0 * dt;
+  const double ce = omega_dt * omega_dt / (1 + g);
+  return {T(2 * g / (1 + g)), T(drude ? 0 : ce), T(ce)};
+}
+
+template <typename T>
+MEEP_CUDA_POLARIZATION_HOST_DEVICE inline T
+lorentzian_increment(T p, T d, T drive, T kappa, T cp, T ce) {
+  // Round products before sums, matching the CPU/CUDA DFT convention.
+  // Do not form the rounded multiplier 1-kappa.
+#if defined(__CUDA_ARCH__)
+  const T damped = __fsub_rn(d, __fmul_rn(kappa, d));
+  const T restored = __fsub_rn(damped, __fmul_rn(cp, p));
+  return __fadd_rn(restored, __fmul_rn(ce, drive));
+#else
+  // Baseline x86-64 has no FMA to contract into.  Otherwise use the existing
+  // volatile-product barrier, including for -march=native with FMA support.
+#if defined(__x86_64__) && !defined(__FMA__) && !defined(__FMA4__)
+  using rounded_product = T;
+#else
+  using rounded_product = volatile T;
+#endif
+  rounded_product damping = kappa * d;
+  const T damped = d - damping;
+  rounded_product restoring = cp * p;
+  const T restored = damped - restoring;
+  rounded_product driving = ce * drive;
+  return restored + driving;
+#endif
+}
 
 MEEP_CUDA_POLARIZATION_HOST_DEVICE inline bool
 lorentzian_positive_zero_fp32(float value) {
@@ -85,7 +133,12 @@ lorentzian_finite_fp32(float value) {
 
 MEEP_CUDA_POLARIZATION_HOST_DEVICE inline bool
 lorentzian_coefficients_finite_fp32(
-    const lorentzian_coefficients_fp32 &coefficients) {
+    const lorentzian_coefficients_fp32 &coefficients,
+    bool increment_state = false) {
+  if (increment_state)
+    return lorentzian_finite_fp32(coefficients.kappa) &&
+           lorentzian_finite_fp32(coefficients.cp) &&
+           lorentzian_finite_fp32(coefficients.ce);
   return lorentzian_finite_fp32(coefficients.gamma_inverse) &&
          lorentzian_finite_fp32(coefficients.gamma_previous) &&
          lorentzian_finite_fp32(coefficients.omega_dt_squared) &&
@@ -138,17 +191,15 @@ apply_lorentzian_increment_update_fp32(
   if (anisotropic && sigma == 0.0f) return;
 
   const float next_increment =
-      coefficients.gamma_inverse *
-      (coefficients.gamma_previous * polarization_increment -
-       coefficients.omega_dt_squared_denominator * polarization +
-       coefficients.omega_dt_squared *
-           (sigma * field + offdiagonal1 + offdiagonal2));
+      lorentzian_increment(polarization, polarization_increment,
+                           sigma * field + offdiagonal1 + offdiagonal2,
+                           coefficients.kappa, coefficients.cp, coefficients.ce);
   if (elide_bit_identical_positive_zero && !anisotropic &&
       lorentzian_positive_zero_fp32(polarization) &&
       lorentzian_positive_zero_fp32(polarization_increment) &&
       lorentzian_positive_zero_fp32(sigma) &&
       lorentzian_finite_fp32(field) &&
-      lorentzian_coefficients_finite_fp32(coefficients) &&
+      lorentzian_coefficients_finite_fp32(coefficients, true) &&
       lorentzian_positive_zero_fp32(next_increment) &&
       lorentzian_positive_zero_fp32(polarization + next_increment))
     return;
@@ -164,7 +215,7 @@ MEEP_CUDA_POLARIZATION_HOST_DEVICE inline bool
 lorentzian_sparse_coefficients_safe_fp32(
     const lorentzian_coefficients_fp32 &coefficients,
     bool increment_state) {
-  if (!lorentzian_coefficients_finite_fp32(coefficients)) return false;
+  if (!lorentzian_coefficients_finite_fp32(coefficients, increment_state)) return false;
   const float field_sign_classes[4] = {0.0f, -0.0f, 1.0f, -1.0f};
   for (int field_class = 0; field_class < 4; ++field_class) {
     float polarization = 0.0f;
@@ -190,6 +241,88 @@ enum gyrotropic_model_fp32 {
   gyrotropic_saturated_fp32 = 2
 };
 
+// Form the inverse from already rounded FP32 coefficients, rounding each
+// entry only once. Intermediate FP32 products can erase weak damping.
+inline void gyrotropic_inverse_fp32(float inverse[9], double gd,
+                                    double gx, double gy, double gz) {
+  const double invdet = 1.0 / gd / (gd * gd + gx * gx + gy * gy + gz * gz);
+  inverse[0] = invdet * (gd * gd + gx * gx);
+  inverse[1] = invdet * (gx * gy + gd * gz);
+  inverse[2] = invdet * (gx * gz - gd * gy);
+  inverse[3] = invdet * (gy * gx - gd * gz);
+  inverse[4] = invdet * (gd * gd + gy * gy);
+  inverse[5] = invdet * (gy * gz + gd * gx);
+  inverse[6] = invdet * (gz * gx + gd * gy);
+  inverse[7] = invdet * (gz * gy - gd * gx);
+  inverse[8] = invdet * (gd * gd + gz * gz);
+}
+
+template <typename T> struct gyrotropic_increment_coefficients {
+  T kappa[9], cp[9], ce[9];
+};
+
+template <typename T>
+inline gyrotropic_increment_coefficients<T>
+make_gyrotropic_increment_coefficients(double omega_0, double gamma,
+                                      double dt, double bx, double by,
+                                      double bz, bool drude) {
+  // Form A^-1 and all complete coefficients in double, then round once.
+  const double pi = 3.141592653589793238462643383279502884;
+  const double g = pi * gamma * dt, gd = 1 + g;
+  const double gx = pi * dt * bx, gy = pi * dt * by, gz = pi * dt * bz;
+  const double omega_dt = 2 * pi * omega_0 * dt;
+  const double w = omega_dt * omega_dt;
+  const double invdet = 1.0 / gd / (gd * gd + gx * gx + gy * gy + gz * gz);
+  const double inv[9] = {
+      invdet * (gd * gd + gx * gx), invdet * (gx * gy + gd * gz),
+      invdet * (gx * gz - gd * gy), invdet * (gy * gx - gd * gz),
+      invdet * (gd * gd + gy * gy), invdet * (gy * gz + gd * gx),
+      invdet * (gz * gx + gd * gy), invdet * (gz * gy - gd * gx),
+      invdet * (gd * gd + gz * gz)};
+  const double decrement[9] = {2 * g, -2 * gz, 2 * gy, 2 * gz, 2 * g, -2 * gx,
+                               -2 * gy, 2 * gx, 2 * g};
+  gyrotropic_increment_coefficients<T> result;
+  for (int row = 0; row < 3; ++row)
+    for (int column = 0; column < 3; ++column) {
+      const int entry = 3 * row + column;
+      // K = A^-1 (A-B), never I minus a rounded near-identity matrix.
+      result.kappa[entry] = T(inv[3 * row] * decrement[column] +
+                              inv[3 * row + 1] * decrement[3 + column] +
+                              inv[3 * row + 2] * decrement[6 + column]);
+      result.cp[entry] = T(drude ? 0 : inv[entry] * w);
+      result.ce[entry] = T(inv[entry] * w);
+    }
+  return result;
+}
+
+template <typename T>
+MEEP_CUDA_POLARIZATION_HOST_DEVICE inline T
+gyrotropic_dot(T a0, T a1, T a2, T x0, T x1, T x2) {
+  // Match lorentzian_increment: round each product before the ordered sums.
+#if defined(__CUDA_ARCH__)
+  return __fadd_rn(__fadd_rn(__fmul_rn(a0, x0), __fmul_rn(a1, x1)),
+                   __fmul_rn(a2, x2));
+#else
+#if defined(__x86_64__) && !defined(__FMA__) && !defined(__FMA4__)
+  using rounded_product = T;
+#else
+  using rounded_product = volatile T;
+#endif
+  rounded_product p0 = a0 * x0, p1 = a1 * x1, p2 = a2 * x2;
+  return (p0 + p1) + p2;
+#endif
+}
+
+template <typename T>
+MEEP_CUDA_POLARIZATION_HOST_DEVICE inline T
+gyrotropic_increment(T d, T damping, T restoring, T driving) {
+#if defined(__CUDA_ARCH__)
+  return __fadd_rn(__fsub_rn(__fsub_rn(d, damping), restoring), driving);
+#else
+  return ((d - damping) - restoring) + driving;
+#endif
+}
+
 struct gyrotropic_coefficients_fp32 {
   int model;
   float inverse[9];
@@ -202,6 +335,8 @@ struct gyrotropic_coefficients_fp32 {
   float gamma_dt;
   float alpha_half;
   float drive_dt;
+  bool increment_state;
+  gyrotropic_increment_coefficients<float> increment;
 };
 
 MEEP_CUDA_POLARIZATION_HOST_DEVICE inline float
@@ -229,6 +364,31 @@ apply_gyrotropic_update_fp32(
   float r1;
   float r2;
 
+  if (coefficients.increment_state &&
+      coefficients.model != gyrotropic_saturated_fp32) {
+    const auto &c = coefficients.increment;
+    const float drive0 = sigma * field0, drive1 = sigma * field1, drive2 = sigma * field2;
+    const float d0 = previous0, d1 = previous1, d2 = previous2;
+    r0 = gyrotropic_increment(d0,
+        gyrotropic_dot(c.kappa[0], c.kappa[1], c.kappa[2], d0, d1, d2),
+        gyrotropic_dot(c.cp[0], c.cp[1], c.cp[2], p0, p1, p2),
+        gyrotropic_dot(c.ce[0], c.ce[1], c.ce[2], drive0, drive1, drive2));
+    r1 = gyrotropic_increment(d1,
+        gyrotropic_dot(c.kappa[3], c.kappa[4], c.kappa[5], d0, d1, d2),
+        gyrotropic_dot(c.cp[3], c.cp[4], c.cp[5], p0, p1, p2),
+        gyrotropic_dot(c.ce[3], c.ce[4], c.ce[5], drive0, drive1, drive2));
+    r2 = gyrotropic_increment(d2,
+        gyrotropic_dot(c.kappa[6], c.kappa[7], c.kappa[8], d0, d1, d2),
+        gyrotropic_dot(c.cp[6], c.cp[7], c.cp[8], p0, p1, p2),
+        gyrotropic_dot(c.ce[6], c.ce[7], c.ce[8], drive0, drive1, drive2));
+    previous0 = r0;
+    previous1 = r1;
+    previous2 = r2;
+    polarization0 += previous0;
+    polarization1 += previous1;
+    polarization2 += previous2;
+    return;
+  }
   if (coefficients.model != gyrotropic_saturated_fp32) {
     r0 = coefficients.diagonal * p0 -
          coefficients.gamma_previous * previous0 +

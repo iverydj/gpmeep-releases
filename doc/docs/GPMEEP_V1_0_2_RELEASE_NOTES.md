@@ -59,7 +59,7 @@ The v1.0.1 provenance-correction notes remain packaged alongside these notes
 so the retained anchor can be audited offline. A v1.0.2 artifact is accepted
 only after an exact clean build, fresh-prefix CPU/GPU1/GPU2/MPI/adjoint checks,
 installed AuNP replay, uninstall/reinstall lifecycle checks, regression tests,
-and independent adversarial audit all pass.
+and adversarial audit all pass.
 
 ## Version-line policy
 

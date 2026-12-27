@@ -372,7 +372,8 @@ void check_lorentzian_increment_specialization(int offdiagonal_count,
   constexpr float offdiagonal2 = -0.03f;
   const float sigma = zero_diagonal ? 0.0f : 0.61f;
   const meep_cuda::detail::lorentzian_coefficients_fp32 coefficients = {
-      0.91f, 0.87f, 0.12f, drude ? 0.0f : 0.12f};
+      0.91f, 0.87f, 0.12f, drude ? 0.0f : 0.12f,
+      0.2083f, drude ? 0.0f : 0.1092f, 0.1092f};
 
   float polarization = initial_p;
   float increment = initial_increment;
@@ -391,24 +392,64 @@ void check_lorentzian_increment_specialization(int offdiagonal_count,
   }
 
   const float expected_increment =
-      coefficients.gamma_inverse *
-      (coefficients.gamma_previous * initial_increment -
-       coefficients.omega_dt_squared_denominator * initial_p +
-       coefficients.omega_dt_squared *
-           (sigma * field +
-            (offdiagonal_count >= 1 ? offdiagonal1 : 0.0f) +
-            (offdiagonal_count >= 2 ? offdiagonal2 : 0.0f)));
+      (1.0 - double(coefficients.kappa)) * initial_increment -
+      double(coefficients.cp) * initial_p + double(coefficients.ce) *
+          (sigma * field +
+           (offdiagonal_count >= 1 ? offdiagonal1 : 0.0f) +
+           (offdiagonal_count >= 2 ? offdiagonal2 : 0.0f));
   require_close(increment, expected_increment,
                 "Lorentzian increment-state increment update");
   require_close(polarization, initial_p + expected_increment,
                 "Lorentzian increment-state polarization update");
 }
 
+void check_lorentzian_increment_coefficients() {
+  const long double pi = 3.141592653589793238462643383279502884L;
+  for (int resolution : {500, 1500, 3000, 6000}) {
+    const double dt = 0.5 / resolution, gamma = 0.053 / 1.23984193;
+    for (bool drude : {false, true}) {
+      const double omega = drude ? 1e-10 : 0.415 / 1.23984193;
+      const auto c =
+          meep_cuda::detail::make_lorentzian_increment_coefficients<float>(
+              omega, gamma, dt, drude);
+      const long double g = pi * gamma * dt;
+      const long double w = 2 * pi * omega * dt;
+      const long double kappa = 2 * g / (1 + g), ce = w * w / (1 + g);
+      const long double tolerance = std::numeric_limits<float>::epsilon() / 2;
+      require(std::abs(c.kappa / kappa - 1) <= tolerance &&
+                  std::abs(c.ce / ce - 1) <= tolerance &&
+                  c.cp == (drude ? 0.0f : c.ce),
+              "increment coefficients retain relative FP32 precision");
+      // A multiplier rounded near one loses this damping.  Scaling by a power
+      // of two makes the decrement exact before the separately rounded subtract.
+      const float d = 0.125f;
+      const float expected = float((1.0L - c.kappa) * d);
+      const float actual = meep_cuda::detail::lorentzian_increment(
+          0.0f, d, 0.0f, c.kappa, c.cp, c.ce);
+      require(std::memcmp(&actual, &expected, sizeof(float)) == 0,
+              "increment damping preserves the small decrement");
+    }
+  }
+  // These inputs distinguish separate rounding from contraction at each stage.
+  volatile float offset = std::ldexp(1.0f, -23);
+  const float x = 1.0f + offset;
+  const float y = 1.0f - offset;
+  require(meep_cuda::detail::lorentzian_increment(
+              0.0f, x, 0.0f, y, 0.0f, 0.0f) == std::ldexp(1.0f, -23),
+          "increment damping product rounds before subtraction");
+  require(meep_cuda::detail::lorentzian_increment(
+              x, 1.0f, 0.0f, 0.0f, y, 0.0f) == 0.0f,
+          "increment restoring product rounds before subtraction");
+  require(meep_cuda::detail::lorentzian_increment(
+              0.0f, -1.0f, x, 0.0f, 0.0f, y) == 0.0f,
+          "increment driving product rounds before addition");
+}
+
 void check_lorentzian_increment_long_horizon() {
   // A zero-drive Drude pole with zero increment must preserve its neutral
   // mode bit-for-bit, including the sign bit of the increment.
   const meep_cuda::detail::lorentzian_coefficients_fp32 drude = {
-      0.97f, 0.93f, 0.0f, 0.0f};
+      0.97f, 0.93f, 0.0f, 0.0f, 0.0979f, 0.0f, 0.0f};
   float polarization = 0.75f;
   float increment = 0.0f;
   const float initial_polarization = polarization;
@@ -425,7 +466,7 @@ void check_lorentzian_increment_long_horizon() {
 
   // With damping and no drive, a nonzero Drude increment must decay.
   const meep_cuda::detail::lorentzian_coefficients_fp32 damped_drude = {
-      1.0f / 1.04f, 0.96f, 0.0f, 0.0f};
+      1.0f / 1.04f, 0.96f, 0.0f, 0.0f, float(0.08 / 1.04), 0.0f, 0.0f};
   polarization = -0.25f;
   increment = 0.125f;
   for (int step = 0; step < 512; ++step)
@@ -439,7 +480,8 @@ void check_lorentzian_increment_long_horizon() {
 
   // Compare a long driven Lorentz recurrence against a long-double oracle.
   const meep_cuda::detail::lorentzian_coefficients_fp32 lorentz = {
-      1.0f / 1.02f, 0.98f, 0.015625f, 0.015625f};
+      1.0f / 1.02f, 0.98f, 0.015625f, 0.015625f,
+      float(0.04 / 1.02), float(0.015625 / 1.02), float(0.015625 / 1.02)};
   constexpr float sigma = 0.71f;
   polarization = 0.13f;
   increment = -0.021f;
@@ -452,14 +494,10 @@ void check_lorentzian_increment_long_horizon() {
         polarization, increment, field, sigma, 0.0f, 0.0f, false,
         lorentz);
     const long double next_increment =
-        static_cast<long double>(lorentz.gamma_inverse) *
-        (static_cast<long double>(lorentz.gamma_previous) *
-             reference_increment -
-         static_cast<long double>(lorentz.omega_dt_squared_denominator) *
-             reference_polarization +
-         static_cast<long double>(lorentz.omega_dt_squared) *
-             static_cast<long double>(sigma) *
-             static_cast<long double>(field));
+        (1.0L - static_cast<long double>(lorentz.kappa)) * reference_increment -
+        static_cast<long double>(lorentz.cp) * reference_polarization +
+        static_cast<long double>(lorentz.ce) *
+            static_cast<long double>(sigma) * static_cast<long double>(field);
     reference_polarization += next_increment;
     reference_increment = next_increment;
   }
@@ -521,7 +559,7 @@ void check_lorentzian_zero_state_elision_safety() {
   };
 
   const lorentzian_coefficients_fp32 regular = {0.91f, 0.87f, 0.12f,
-                                                 0.12f};
+                                                 0.12f, 0.2083f, 0.1092f, 0.1092f};
   require(meep_cuda::detail::lorentzian_sparse_coefficients_safe_fp32(
               regular, false),
           "previous-state sparse coefficient predicate accepts regular tuple");
@@ -577,7 +615,7 @@ void check_lorentzian_zero_state_elision_safety() {
   compare_previous_state(0.0f, 0.0f, 0.42f, 0.0f, false, nonfinite,
                          "infinite coefficient uses legacy path");
   nonfinite = regular;
-  nonfinite.omega_dt_squared = quiet_nan;
+  nonfinite.ce = quiet_nan;
   require(!meep_cuda::detail::lorentzian_sparse_coefficients_safe_fp32(
               nonfinite, true),
           "non-finite increment tuple is sparse-unsafe");
@@ -601,7 +639,7 @@ void check_lorentzian_zero_state_elision_safety() {
           "negative-zero and non-finite sparse states are active");
 }
 
-void check_gyrotropic_specialization(int model) {
+void check_gyrotropic_specialization(int model, bool increment_state) {
   const float initial_p[3] = {0.31f, -0.27f, 0.19f};
   const float initial_previous[3] = {-0.11f, 0.23f, -0.17f};
   const float field[3] = {0.43f, -0.29f, 0.37f};
@@ -621,10 +659,37 @@ void check_gyrotropic_specialization(int model) {
       0.14f,
       0.031f,
       0.008f,
-      0.052f};
+      0.052f,
+      increment_state};
+
+  coefficients.increment = meep_cuda::detail::make_gyrotropic_increment_coefficients<float>(
+      1.0, 0.0427474, 0.0005, 0.09, 0.07, 0.12,
+      model == meep_cuda::detail::gyrotropic_drude_fp32);
 
   float r[3];
-  if (model != meep_cuda::detail::gyrotropic_saturated_fp32) {
+  const bool increment = increment_state &&
+      model != meep_cuda::detail::gyrotropic_saturated_fp32;
+  if (increment) {
+    // Independent oracle: explicitly round every product and sum in the
+    // matrix-vector products, then the three increment stages.
+    const auto &c = coefficients.increment;
+    for (int row = 0; row < 3; ++row) {
+      float terms[3];
+      const float *matrices[] = {c.kappa, c.cp, c.ce};
+      for (int term = 0; term < 3; ++term) {
+        float product[3];
+        for (int column = 0; column < 3; ++column) {
+          const float value = term == 0 ? initial_previous[column] :
+                              term == 1 ? initial_p[column] : sigma * field[column];
+          volatile float rounded = matrices[term][3 * row + column] * value;
+          product[column] = rounded;
+        }
+        terms[term] = (product[0] + product[1]) + product[2];
+      }
+      r[row] = ((initial_previous[row] - terms[0]) - terms[1]) + terms[2];
+    }
+  }
+  else if (model != meep_cuda::detail::gyrotropic_saturated_fp32) {
     r[0] = coefficients.diagonal * initial_p[0] -
            coefficients.gamma_previous * initial_previous[0] +
            coefficients.omega_dt_squared * sigma * field[0] -
@@ -667,7 +732,7 @@ void check_gyrotropic_specialization(int model) {
 
   float expected[3];
   for (int row = 0; row < 3; ++row)
-    expected[row] =
+    expected[row] = increment ? r[row] :
         coefficients.inverse[3 * row] * r[0] +
         coefficients.inverse[3 * row + 1] * r[1] +
         coefficients.inverse[3 * row + 2] * r[2];
@@ -681,18 +746,110 @@ void check_gyrotropic_specialization(int model) {
       previous[1], previous[2], field[0], field[1], field[2], sigma,
       coefficients);
   for (int direction = 0; direction < 3; ++direction) {
+    if (increment)
+      require(previous[direction] == expected[direction],
+              "gyrotropic increment operation sequence changed");
     require_close(
-        polarization[direction], expected[direction],
+        polarization[direction],
+        expected[direction] + (increment ? initial_p[direction] : 0),
         "gyrotropic polarization update");
     require_close(
-        previous[direction], initial_p[direction],
-        "gyrotropic previous-polarization update");
+        previous[direction], increment ? expected[direction] : initial_p[direction],
+        "gyrotropic auxiliary-state update");
+  }
+}
+
+void check_gyrotropic_drude_long_time() {
+  using namespace meep_cuda::detail;
+  const double pi = std::acos(-1.0);
+  const float dt = 0.0005f, gamma = 0.0427474f, bias = 0.05f;
+  const float g = 2 * pi * gamma * dt;
+  const float gd = 1 + g / 2, pt = pi * dt, gz = pt * bias;
+  gyrotropic_coefficients_fp32 c = {};
+  c.model = gyrotropic_drude_fp32;
+  c.diagonal = 2;
+  c.gamma_previous = 1 - g / 2;
+  const float omega_dt = 2 * pi * dt;
+  c.omega_dt_squared = omega_dt * omega_dt;
+  c.precession_half_dt = pt;
+  c.gyro[1] = bias;
+  c.gyro[3] = -bias;
+  gyrotropic_inverse_fp32(c.inverse, gd, 0, 0, gz);
+
+  c.increment = make_gyrotropic_increment_coefficients<float>(1, gamma, dt, 0, 0, bias, true);
+  // The stored-coefficient increment multiplier is I-K.
+  const double a = 1 - double(c.increment.kappa[0]);
+  const double b = -double(c.increment.kappa[1]);
+  const double denominator = (1-a)*(1-a) + b*b;
+  const double initial_d = 1e-3f;
+  const double limit_x = 1 + ((1-a)*a - b*b) * initial_d / denominator;
+  const double limit_y = -b * initial_d / denominator;
+  float p[3] = {1, 0, 0}, d[3] = {1e-3f, 0, 0};
+  float legacy[3] = {1, 0, 0}, previous[3] = {1-1e-3f, 0, 0};
+  for (int step = 0; step < 200000; ++step) {
+    c.increment_state = true;
+    apply_gyrotropic_update_fp32(p[0], p[1], p[2], d[0], d[1], d[2],
+                                0, 0, 0, 40.3f, c);
+    c.increment_state = false;
+    apply_gyrotropic_update_fp32(legacy[0], legacy[1], legacy[2],
+                                previous[0], previous[1], previous[2],
+                                0, 0, 0, 40.3f, c);
+  }
+  require(std::hypot(d[0], d[1]) < 1e-12,
+          "gyrotropic Drude increment did not decay");
+  require(std::hypot(p[0]-limit_x, p[1]-limit_y) <
+              1e-2 * std::hypot(limit_x, limit_y),
+          "gyrotropic Drude polarization missed its exact limit");
+  require(std::hypot(legacy[0], legacy[1]) > 1e3,
+          "gyrotropic previous-P control did not reproduce unstable root");
+  std::cout << "gyrotropic Drude 200000 steps: |d|=" << std::hypot(d[0], d[1])
+            << " P=(" << p[0] << "," << p[1] << ") exact=("
+            << limit_x << "," << limit_y << ") previous |P|="
+            << std::hypot(legacy[0], legacy[1]) << '\n';
+}
+
+void check_gyrotropic_increment_coefficients() {
+  using namespace meep_cuda::detail;
+  volatile float offset = std::ldexp(1.0f, -23);
+  const float x = 1 + offset, y = 1 - offset;
+  require(gyrotropic_dot(y, -1.0f, 0.0f, x, 1.0f, 0.0f) == 0,
+          "gyrotropic dot products must round before addition");
+  require(gyrotropic_dot(-1.0f, 0.0f, y, 1.0f, 0.0f, x) == 0,
+          "gyrotropic final product must round before addition");
+  for (double dt : {0.0005, 0.5 / 6000, 1e-10}) {
+    const auto zero = make_gyrotropic_increment_coefficients<float>(1, .0427474, dt, 0, 0, 0, true);
+    const double g = std::acos(-1.0) * .0427474 * dt;
+    require(std::abs(zero.kappa[0] / (2 * g / (1 + g)) - 1) < 6e-8,
+            "gyrotropic small damping decrement lost relative accuracy");
+    for (bool drude : {false, true}) {
+      const auto c = make_gyrotropic_increment_coefficients<float>(1, .0427474, dt, .09, -.07, .12, drude);
+      const long double pt = std::acos(-1.0L) * dt;
+      const long double gd = 1 + pt * .0427474L;
+      const long double G[9] = {0, .12L, .07L, -.12L, 0, .09L, -.07L, -.09L, 0};
+      const long double w = 4 * pt * pt;
+      for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+          long double ak = 0, ae = 0, ap = 0;
+          for (int k = 0; k < 3; ++k) {
+            const long double a = (i == k ? gd : 0) - pt * G[3 * i + k];
+            ak += a * c.kappa[3 * k + j];
+            ae += a * c.ce[3 * k + j];
+            ap += a * c.cp[3 * k + j];
+          }
+          const long double target = (i == j ? 2 * pt * .0427474L : 0) - 2 * pt * G[3 * i + j];
+          require(std::abs(ak - target) < 1e-7L * std::abs(target), "A K != A-B");
+          require(std::abs(ae - (i == j ? w : 0)) < 1e-7L * w, "A Ce != w I");
+          require(std::abs(ap - (i == j && !drude ? w : 0)) < 1e-7L * w, "A Cp != wd I");
+        }
+    }
   }
 }
 
 } // namespace
 
 int main() {
+  check_gyrotropic_increment_coefficients();
+  check_gyrotropic_drude_long_time();
   const std::size_t size_max = std::numeric_limits<std::size_t>::max();
   require(
       meep_cuda::detail::warp_aligned_point_count(31u) == 32u,
@@ -847,11 +1004,13 @@ int main() {
       for (int zero_diagonal = 0; zero_diagonal < 2; ++zero_diagonal)
         check_lorentzian_increment_specialization(
             offdiagonal_count, drude != 0, zero_diagonal != 0);
+  check_lorentzian_increment_coefficients();
   check_lorentzian_increment_long_horizon();
   check_lorentzian_zero_state_elision_safety();
   for (int model = meep_cuda::detail::gyrotropic_lorentzian_fp32;
        model <= meep_cuda::detail::gyrotropic_saturated_fp32; ++model)
-    check_gyrotropic_specialization(model);
+    for (bool increment_state : {false, true})
+      check_gyrotropic_specialization(model, increment_state);
 
   std::cout << "PASS: host structured indexing, Cartesian/cylindrical curl, "
                "additive/BFAST correction, E/H, Lorentzian, conditioned "

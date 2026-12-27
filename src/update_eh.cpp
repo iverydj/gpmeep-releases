@@ -277,45 +277,68 @@ bool fields_chunk::update_eh(field_type ft, bool skip_w_components) {
 
   if (cuda_f_minus_p) {
 #if MEEP_HAVE_CUDA
-    FOR_FT_COMPONENTS(ft, ec) if (f[ec][0]) {
-      const component dc = field_type_component(ft2, ec);
-      DOCMP if (f_minus_p[dc][cmp]) {
-        gpu::detail::resident_copy_fp32(
-            cuda_session.cache(), f_minus_p[dc][cmp], f[dc][cmp], ntot);
+    bool all_lorentzian = true;
+    for (polarization_state *p = pol[ft]; p; p = p->next)
+      all_lorentzian = all_lorentzian &&
+          typeid(*p->s) == typeid(lorentzian_susceptibility);
+    if (all_lorentzian) {
+      std::vector<const float *> poles;
+      FOR_FT_COMPONENTS(ft, ec) if (f[ec][0]) {
+        const component dc = field_type_component(ft2, ec);
+        DOCMP if (f_minus_p[dc][cmp]) {
+          poles.clear();
+          for (polarization_state *p = pol[ft]; p; p = p->next) {
+            const realnum *array =
+                static_cast<const lorentzian_susceptibility *>(p->s)
+                    ->polarization_array(ec, cmp, p->data);
+            if (array) poles.push_back(array);
+          }
+          gpu::detail::resident_copy_subtract_fp32(
+              cuda_session.cache(), f_minus_p[dc][cmp], f[dc][cmp], poles, ntot);
+        }
       }
     }
-
-    for (polarization_state *p = pol[ft]; p; p = p->next)
-      if (p->data) {
-        const lorentzian_susceptibility *lorentzian =
-            dynamic_cast<const lorentzian_susceptibility *>(p->s);
-        const bool standard_lorentzian =
-            lorentzian &&
-            typeid(*p->s) == typeid(lorentzian_susceptibility);
-        const gyrotropic_susceptibility *gyrotropic =
-            dynamic_cast<const gyrotropic_susceptibility *>(p->s);
-        const bool standard_gyrotropic =
-            gyrotropic &&
-            typeid(*p->s) == typeid(gyrotropic_susceptibility);
-        const multilevel_susceptibility *multilevel =
-            dynamic_cast<const multilevel_susceptibility *>(p->s);
-        const bool standard_multilevel =
-            multilevel &&
-            typeid(*p->s) == typeid(multilevel_susceptibility);
-        bool subtracted = false;
-        if (standard_lorentzian)
-          subtracted = lorentzian->subtract_P_cuda(
-              cuda_session.cache(), ft, f_minus_p, p->data);
-        else if (standard_gyrotropic)
-          subtracted = gyrotropic->subtract_P_cuda(
-              cuda_session.cache(), ft, f_minus_p, p->data);
-        else if (standard_multilevel)
-          subtracted = multilevel->subtract_P_cuda(
-              cuda_session.cache(), ft, f_minus_p, p->data);
-        if (!subtracted)
-          throw std::logic_error(
-              "preflighted CUDA polarization subtraction was not dispatched");
+    else {
+      FOR_FT_COMPONENTS(ft, ec) if (f[ec][0]) {
+        const component dc = field_type_component(ft2, ec);
+        DOCMP if (f_minus_p[dc][cmp]) {
+          gpu::detail::resident_copy_fp32(
+              cuda_session.cache(), f_minus_p[dc][cmp], f[dc][cmp], ntot);
+        }
       }
+
+      for (polarization_state *p = pol[ft]; p; p = p->next)
+        if (p->data) {
+          const lorentzian_susceptibility *lorentzian =
+              dynamic_cast<const lorentzian_susceptibility *>(p->s);
+          const bool standard_lorentzian =
+              lorentzian &&
+              typeid(*p->s) == typeid(lorentzian_susceptibility);
+          const gyrotropic_susceptibility *gyrotropic =
+              dynamic_cast<const gyrotropic_susceptibility *>(p->s);
+          const bool standard_gyrotropic =
+              gyrotropic &&
+              typeid(*p->s) == typeid(gyrotropic_susceptibility);
+          const multilevel_susceptibility *multilevel =
+              dynamic_cast<const multilevel_susceptibility *>(p->s);
+          const bool standard_multilevel =
+              multilevel &&
+              typeid(*p->s) == typeid(multilevel_susceptibility);
+          bool subtracted = false;
+          if (standard_lorentzian)
+            subtracted = lorentzian->subtract_P_cuda(
+                cuda_session.cache(), ft, f_minus_p, p->data);
+          else if (standard_gyrotropic)
+            subtracted = gyrotropic->subtract_P_cuda(
+                cuda_session.cache(), ft, f_minus_p, p->data);
+          else if (standard_multilevel)
+            subtracted = multilevel->subtract_P_cuda(
+                cuda_session.cache(), ft, f_minus_p, p->data);
+          if (!subtracted)
+            throw std::logic_error(
+                "preflighted CUDA polarization subtraction was not dispatched");
+        }
+    }
 #endif
   }
   else {
@@ -389,7 +412,7 @@ bool fields_chunk::update_eh(field_type ft, bool skip_w_components) {
   const std::vector<grid_volume> &update_volumes = gvs_eh[ft];
   const bool coalesce_cuda_tiles =
       cuda_session.active() && update_volumes.size() > 1 &&
-      std::getenv("MEEP_GPU_DISABLE_TILE_COALESCING") == nullptr;
+      gpu::detail::step_environment(gpu::detail::step_environment_key::disable_tile_coalescing) == nullptr;
   const size_t execution_volume_count =
       coalesce_cuda_tiles ? 1 : update_volumes.size();
   bool recorded_tile_coalescing = false;

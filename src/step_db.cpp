@@ -150,9 +150,9 @@ curl_phase_replay_topology current_curl_phase_replay_topology(
   for (double value : owner.bfast_scaled_k)
     hash = curl_phase_hash_double(hash, value);
   const bool tile_coalescing_disabled =
-      std::getenv("MEEP_GPU_DISABLE_TILE_COALESCING") != nullptr;
+      gpu::detail::step_environment(gpu::detail::step_environment_key::disable_tile_coalescing) != nullptr;
   const bool batched_tiles_disabled =
-      std::getenv("MEEP_GPU_DISABLE_BATCHED_TILES") != nullptr;
+      gpu::detail::step_environment(gpu::detail::step_environment_key::disable_batched_tiles) != nullptr;
   hash = curl_phase_hash_mix(hash, tile_coalescing_disabled ? 1u : 0u);
   hash = curl_phase_hash_mix(hash, batched_tiles_disabled ? 1u : 0u);
 
@@ -237,7 +237,7 @@ curl_phase_replay_topology current_curl_phase_replay_topology(
 
 void record_replayed_curl_tile_coalescing(fields &owner,
                                           field_type ft) noexcept {
-  if (std::getenv("MEEP_GPU_DISABLE_TILE_COALESCING") != nullptr) return;
+  if (gpu::detail::step_environment(gpu::detail::step_environment_key::disable_tile_coalescing) != nullptr) return;
   for (int chunk_index = 0; chunk_index < owner.num_chunks;
        ++chunk_index) {
     fields_chunk *chunk = owner.chunks[chunk_index];
@@ -344,7 +344,7 @@ std::vector<curl_box> curl_region_boxes(const ivec &full_is,
 
 size_t halo_curl_minimum_interior_points() {
   const char *value =
-      std::getenv("MEEP_GPU_HALO_CURL_MIN_INTERIOR_POINTS");
+      gpu::detail::step_environment(gpu::detail::step_environment_key::halo_curl_min_interior_points);
   if (!value || !*value) return 65536;
   for (const char *digit = value; *digit; ++digit)
     if (*digit < '0' || *digit > '9')
@@ -1089,7 +1089,7 @@ bool fields_chunk::step_db(field_type ft) {
   // diagnostic legacy path.
   const bool coalesce_cuda_tiles =
       cuda_session.active() && gvs_tiled.size() > 1 &&
-      std::getenv("MEEP_GPU_DISABLE_TILE_COALESCING") == nullptr;
+      gpu::detail::step_environment(gpu::detail::step_environment_key::disable_tile_coalescing) == nullptr;
   const size_t execution_volume_count =
       coalesce_cuda_tiles ? 1 : gvs_tiled.size();
 #if MEEP_HAVE_CUDA
@@ -1199,7 +1199,7 @@ bool fields_chunk::step_db(field_type ft) {
         const bool cuda_eligible = f_p || f_m;
         const bool batch_tiles =
             execution_volume_count > 1 &&
-            std::getenv("MEEP_GPU_DISABLE_BATCHED_TILES") == nullptr;
+            gpu::detail::step_environment(gpu::detail::step_environment_key::disable_batched_tiles) == nullptr;
         if (cuda_session.active() && !cuda_eligible)
           throw std::logic_error("Meep CUDA phase eligibility changed during a curl update");
         if (cuda_eligible && cuda_session.active()) {

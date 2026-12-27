@@ -276,7 +276,7 @@ The size/run diagnostic accepts `--topology cpu1` or `cuda1` and the paired
 replace the practical CPU8/GPU1 M4 comparison used for a recommendation.
 
 Before the final M4 source is accepted, the repository must already be
-versioned as 1.1.0. An independent audit then freezes the source policy and the
+versioned as 1.1.0. An external audit then freezes the source policy and the
 exact verifier bytes outside the repository. The release-source commit must be
 the exact M4 measured-source commit: no tracked source, documentation, test,
 script, packaging, or metadata change is permitted after measurement. All
@@ -390,7 +390,7 @@ can otherwise appear to have the same namespace ID. The current Ubuntu 26.04 dev
 additional smoke test but cannot replace either required witness. Wider non-Ubuntu Unix
 portability remains a future compatibility item, not a v1.1.0 release claim.
 
-The independent final-audit role likewise references the raw immutable audit
+The final audit role likewise references the raw immutable audit
 producer terminal, pinned by an external SHA-256, rather than trusting a
 handwritten wrapper summary. Its exact F-01 through F-13 finding inventory and
 critical/high/medium open count are replayed; release requires zero material

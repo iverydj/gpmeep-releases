@@ -115,7 +115,7 @@ README_ARCHITECTURE_REQUIRED_PROSE = {
         "`auto` is rejected",
         "entirely CPU or entirely CUDA for that fields owner",
         "advises CPU or CUDA but never changes the explicit choice",
-        "current reference floor is 524,288 local cells",
+        "size floor depends on dimensionality and dispersive media",
         "versioned calibration input rather than an application API or a speed guarantee",
     ),
     "Persistent field residency and coherence": (

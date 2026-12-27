@@ -19,6 +19,7 @@ import threading
 import types
 import typing
 import unittest
+import warnings
 from unittest import mock
 import weakref
 import sys
@@ -325,6 +326,500 @@ class MP:
 
 
 class BackendPolicyTest(unittest.TestCase):
+    @staticmethod
+    def threshold_simulation(directions, cells, dispersive=False):
+        simulation = Simulation(resolution=1)
+        simulation.dimensions = 3
+        simulation.cell_size = Vector(cells, 1, 1) if directions == 3 else (
+            Vector(cells, 1, 0) if directions == 2 else (
+                Vector(0, 0, cells) if directions == 1 else Vector()
+            )
+        )
+        if dispersive:
+            simulation.default_material = types.SimpleNamespace(
+                E_susceptibilities=[types.SimpleNamespace(frequency=1)],
+                H_susceptibilities=[],
+            )
+        return simulation
+
+    def test_threshold_table_boundaries_for_both_selected_backends(self):
+        expected = {
+            (3, False): 131072, (3, True): 49152,
+            (2, False): 786432, (2, True): 131072,
+            (1, False): 1048576, (1, True): 98304,
+            (0, False): None, (0, True): None,
+        }
+        self.assertEqual(policy.MINIMUM_RANK_LOCAL_CELLS, expected)
+        for (directions, dispersive), threshold in expected.items():
+            # Disabled rows have no boundary: exercise small and very large grids.
+            for cells in ((threshold - 1, threshold) if threshold else (1, 10000000)):
+                for selected in ("cpu", "cuda"):
+                    with self.subTest(directions=directions, dispersive=dispersive,
+                                      cells=cells, selected=selected):
+                        policy._reset_for_testing()
+                        simulation = self.threshold_simulation(directions, cells, dispersive)
+                        recommended = "cuda" if threshold and cells >= threshold else "cpu"
+                        if selected != recommended:
+                            with self.assertRaises(policy.BackendRecommendationMismatch) as caught:
+                                policy.guard_run(MP(selected), simulation, 1000, None)
+                            telemetry = caught.exception.telemetry
+                            self.assertIn(f"{directions}D,", str(caught.exception))
+                            if threshold:
+                                self.assertIn(f"threshold {threshold:,} cells per rank", str(caught.exception))
+                        else:
+                            telemetry = policy.guard_run(MP(selected), simulation, 1000, None)
+                        self.assertEqual(telemetry["recommended_backend"], recommended)
+                        self.assertEqual(telemetry["extended_directions"], directions)
+                        self.assertIs(telemetry["dispersive"], dispersive)
+                        self.assertEqual(telemetry["minimum_rank_local_cells"], threshold)
+
+    def test_extended_directions_include_collapsed_3d_and_cylindrical(self):
+        simulation = self.threshold_simulation(2, 100)
+        self.assertEqual(len(policy._cell_extents(simulation)), 2)
+        simulation.dimensions = -2
+        simulation.cell_size = Vector(100, 0, 100)
+        telemetry = policy.guard_run(MP(), simulation, 1000, None)
+        self.assertEqual(telemetry["extended_directions"], 2)
+        self.assertEqual(telemetry["minimum_rank_local_cells"], 786432)
+        self.assertEqual(telemetry["rank_local_cells"], [10000])
+
+    def test_dispersive_detection_reuses_named_media(self):
+        import meep as mp
+
+        for susceptibility in ("E_susceptibilities", "H_susceptibilities"):
+            medium = mp.Medium(**{susceptibility: [mp.LorentzianSusceptibility(frequency=1)]})
+            for location in ("geometry", "default_material", "extra_materials", "medium1", "medium2"):
+                with self.subTest(susceptibility=susceptibility, location=location):
+                    simulation = Simulation()
+                    if location == "geometry":
+                        simulation.geometry = [mp.Block(size=mp.Vector3(1, 1, 1), material=medium)]
+                    elif location == "extra_materials":
+                        simulation.extra_materials = [medium]
+                    elif location.startswith("medium"):
+                        pair = (medium, mp.Medium()) if location == "medium1" else (mp.Medium(), medium)
+                        simulation.default_material = mp.MaterialGrid(mp.Vector3(1, 1, 1), *pair)
+                    else:
+                        simulation.default_material = medium
+                    self.assertTrue(policy._susceptibility_groups(simulation))
+        for field in ("material_function", "epsilon_func", "epsilon_input_file", "default_material", "geometry"):
+            with self.subTest(uninspectable=field):
+                simulation = Simulation()
+                callback = lambda point: medium
+                callback.E_susceptibilities = medium.E_susceptibilities
+                callback.H_susceptibilities = medium.H_susceptibilities
+                value = "uninspected.h5" if field == "epsilon_input_file" else callback
+                if field == "geometry":
+                    value = [mp.Block(size=mp.Vector3(1, 1, 1), material=callback)]
+                setattr(simulation, field, value)
+                self.assertFalse(policy._susceptibility_groups(simulation))
+        simulation.default_material = mp.Medium(D_conductivity=1, B_conductivity=2)
+        self.assertFalse(policy._susceptibility_groups(simulation))
+
+    def test_symmetries_reduce_size_once_and_preserve_memory_estimate(self):
+        simulation = self.threshold_simulation(3, 262144)
+        simulation.symmetries = [type("Mirror", (), {})(), type("Mirror", (), {})()]
+        mp = MP()
+        expected_bytes = policy._estimated_device_bytes(mp, simulation, 262144)
+        telemetry = policy.guard_run(mp, simulation, 1000, None)
+        self.assertEqual(telemetry["rank_local_cells"], [65536])
+        self.assertEqual(telemetry["recommended_backend"], "cpu")
+        self.assertEqual(telemetry["transfer_bytes"], expected_bytes)
+        simulation.cell_size.x = 17
+        telemetry = policy.guard_run(MP(ranks=2), simulation, 1000, None)
+        self.assertEqual(telemetry["rank_local_cells"], [3, 3])
+
+    def test_monitor_limit_uses_3d_dispersive_threshold(self):
+        for cells, recommended in ((4 * 49152 - 1, "cpu"), (4 * 49152, "cuda")):
+            simulation = self.threshold_simulation(3, cells, True)
+            simulation.dft_objects = [None] * 64
+            telemetry = policy.guard_run(MP(recommended), simulation, 1000, None)
+            self.assertEqual(telemetry["recommended_backend"], recommended)
+        simulation.dft_objects = []
+        self.assertEqual(policy.guard_run(MP(), simulation, 1, None)["recommended_backend"], "cpu")
+
+    def test_threshold_row_disagreement_fails_collectively(self):
+        for key, value in (("extended_directions", 3), ("dispersive", True),
+                           ("minimum_rank_local_cells", 1)):
+            def disagree(record, records):
+                decoded = json.loads(record)
+                if "size_eligible" in decoded:
+                    records[1] = json.dumps({**decoded, key: value})
+                return records
+            with self.subTest(key=key), self.assertRaisesRegex(
+                policy.BackendRecommendationError, key + " differs across MPI ranks"
+            ):
+                policy.guard_run(MP(ranks=2, transform=disagree), Simulation(), 1000, None)
+
+    def test_threshold_row_changes_invalidate_both_acknowledgement_scopes(self):
+        for scope in ("simulation", "process"):
+            for change in ("directions", "dispersive", "threshold"):
+                with self.subTest(scope=scope, change=change):
+                    policy._reset_for_testing()
+                    simulation = self.threshold_simulation(3, 1000)
+                    mp = MP("cuda")
+                    with self.assertRaises(policy.BackendRecommendationMismatch) as caught:
+                        policy.guard_run(mp, simulation, 1000, None)
+                    policy.acknowledge_backend_mismatch(caught.exception.challenge, "test row binding", scope=scope)
+                    before = policy.guard_run(mp, simulation, 1000, None)
+                    self.assertTrue(policy.guard_run(mp, simulation, 1000, None)["acknowledgement_reused"])
+                    if change == "directions":
+                        simulation.cell_size.z = 0
+                    elif change == "dispersive":
+                        simulation.default_material = self.threshold_simulation(3, 1000, True).default_material
+                    with mock.patch.dict(policy.MINIMUM_RANK_LOCAL_CELLS):
+                        if change == "threshold":
+                            policy.MINIMUM_RANK_LOCAL_CELLS[3, False] += 1
+                        with self.assertRaises(policy.BackendRecommendationMismatch) as changed:
+                            policy.guard_run(mp, simulation, 1000, None)
+                        self.assertNotEqual(before["acknowledgement_scope_digest"],
+                                            changed.exception.telemetry["acknowledgement_scope_digest"])
+
+    def test_pending_acknowledgement_binds_calibrated_threshold(self):
+        simulation = self.threshold_simulation(3, 1000)
+        mp = MP("cuda")
+        with self.assertRaises(policy.BackendRecommendationMismatch) as caught:
+            policy.guard_run(mp, simulation, 1000, None)
+        policy.acknowledge_backend_mismatch(caught.exception.challenge, "test pending row binding")
+        with mock.patch.dict(policy.MINIMUM_RANK_LOCAL_CELLS):
+            policy.MINIMUM_RANK_LOCAL_CELLS[3, False] += 1
+            with self.assertRaises(policy.BackendRecommendationMismatch) as changed:
+                policy.guard_run(mp, simulation, 1000, None)
+            self.assertNotEqual(caught.exception.challenge, changed.exception.challenge)
+
+    def test_live_guard_telemetry_matches_validation_helper(self):
+        path = _POLICY_PATH.parents[1] / "scripts/gpmeep_backend_guard.py"
+        spec = importlib.util.spec_from_file_location("guard_helper_contract_test", path)
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        for scope in ("simulation", "process"):
+            policy._reset_for_testing()
+            mp = MP("cuda")
+            mp.backend_policy = policy
+            mp.gpu.acknowledge_backend_mismatch = policy.acknowledge_backend_mismatch
+            simulation = Simulation()
+            def operation():
+                mp.gpu.recommendation = policy.guard_run(mp, simulation, 1000, None)
+            _, evidence = helper.invoke_with_acknowledgement(
+                mp, simulation, operation, "test live telemetry agreement", scope
+            )
+            helper.validate_evidence(evidence, expected_backend="cuda",
+                                     expected_reason="test live telemetry agreement")
+            _, reused = helper.invoke_with_acknowledgement(
+                mp, simulation, operation, "test live telemetry agreement", scope
+            )
+            helper.validate_evidence(reused, expected_backend="cuda",
+                                     expected_reason="test live telemetry agreement")
+            self.assertEqual(set(evidence["final_telemetry"]), helper._TELEMETRY_KEYS)
+            self.assertTrue(reused["acknowledgement_reused"])
+        matching = policy.guard_run(MP(), Simulation(), 1000, None)
+        helper._telemetry(matching, "live matching")
+
+    def test_plain_lambdas_and_numeric_closures_are_exact(self):
+        def plain():
+            return lambda t: t + 1
+
+        def closure(number):
+            return lambda t: t + number
+
+        def native_call():
+            return lambda t: np.sin(t)
+
+        for factory in (plain, lambda: closure(3), native_call):
+            first, second = factory(), factory()
+            self.assertIsNot(first, second)
+            self.assertEqual(policy._canonical(first), policy._canonical(second))
+            simulation = Simulation(100)
+            simulation.sources[0].src.src_func = first
+            with self.assertRaises(policy.BackendRecommendationMismatch) as caught:
+                policy.guard_run(MP("cuda"), simulation, 10, None)
+            self.assertTrue(caught.exception.telemetry["workload_fingerprint_exact"])
+            self.assertEqual(
+                caught.exception.telemetry["workload_fingerprint_non_exact_types"], []
+            )
+
+    def test_custom_source_random_lambda_is_acknowledgeable(self):
+        # Construct the real source wrappers, without initializing/running Meep.
+        import meep as mp
+
+        for scope in ("simulation", "process"):
+            with self.subTest(scope=scope):
+                policy._reset_for_testing()
+                simulation = Simulation(100)
+                simulation.sources = [mp.Source(
+                    mp.CustomSource(src_func=lambda t: np.random.randn()),
+                    component=mp.Ez, center=mp.Vector3(),
+                )]
+                with self.assertRaises(policy.BackendRecommendationMismatch) as caught:
+                    policy.guard_run(MP("cuda"), simulation, 10, None)
+                self.assertFalse(caught.exception.telemetry["workload_fingerprint_exact"])
+                self.assertTrue(
+                    caught.exception.telemetry["workload_fingerprint_non_exact_types"]
+                )
+                policy.acknowledge_backend_mismatch(
+                    caught.exception.challenge, "allow stochastic source", scope=scope
+                )
+                accepted = policy.guard_run(MP("cuda"), simulation, 10, None)
+                self.assertTrue(accepted["acknowledgement"])
+                self.assertEqual(accepted["acknowledgement_scope"], scope)
+                self.assertEqual(accepted["acknowledgement_digest"], caught.exception.challenge)
+
+        with self.assertRaisesRegex(
+            policy._CannotCanonicalizeExactly, "native callable implementation"
+        ):
+            policy._canonical(np.random.randn)
+
+    def test_real_spoofed_function_code_stays_fatal_with_inexact_state(self):
+        class Spoof:
+            __code__ = (lambda: 1).__code__
+
+            def __call__(self):
+                return 2
+
+        value = Spoof()
+        with self.assertRaisesRegex(policy.BackendRecommendationError, "spoofed function code"):
+            policy._canonical(value)
+        for callbacks in ((value,), (np.random.randn, value), (value, np.random.randn)):
+            with self.subTest(opaque=len(callbacks) > 1):
+                with self.assertRaisesRegex(
+                    policy.BackendRecommendationError, "spoofed function code"
+                ) as caught:
+                    policy.guard_run(MP("cuda"), Simulation(100), 10, None, callbacks)
+                self.assertNotIsInstance(caught.exception, policy.BackendRecommendationMismatch)
+
+    def test_trusted_dependency_mutation_stays_fatal_with_inexact_state(self):
+        import meep.simulation as simulation_module
+
+        def changed_fix_dft_args(args, index):
+            return ("changed",)
+
+        # The installed package is outside this checkout policy's trust root.
+        # Snapshot its real dependency alongside the existing trusted fixture;
+        # the workload's memoized package check must authenticate both roots.
+        dependency = simulation_module.fix_dft_args
+        roots = (TrustedMeepGeometry, dependency)
+        graph = policy._trusted_dependency_graph_snapshot(
+            roots,
+            traversal_filter=lambda value: (
+                value in roots or value is TrustedMeepGeometry.semantic_value
+            ),
+        )
+        self.assertIn(dependency, graph["functions"])
+        original_code = dependency.__code__
+        with mock.patch.object(policy, "_TRUSTED_MEEP_DEPENDENCY_GRAPH", graph):
+            for opaque in (False, True):
+                # Two ranks here are serialized mock records, never an MPI job.
+                for backend, ranks in (("cuda", 1), ("cpu", 2)):
+                    with self.subTest(opaque=opaque, backend=backend):
+                        policy._reset_for_testing()
+                        simulation = Simulation(100)
+                        simulation.geometry = [TrustedMeepGeometry()]
+                        if opaque:
+                            simulation.sources[0].src.src_func = lambda t: np.random.randn()
+                        with self.assertRaises(policy.BackendRecommendationMismatch) as baseline:
+                            policy.guard_run(MP("cuda"), simulation, 10, None)
+                        self.assertEqual(
+                            baseline.exception.telemetry["workload_fingerprint_exact"],
+                            not opaque,
+                        )
+                        policy._reset_for_testing()
+                        try:
+                            dependency.__code__ = changed_fix_dft_args.__code__
+                            with self.assertRaisesRegex(
+                                policy.BackendRecommendationError,
+                                "distributed gpmeep exact workload preflight failed.*"
+                                "package dependency was modified.*Under MPI the guard cannot "
+                                "compare this workload across ranks",
+                            ) as caught:
+                                policy.guard_run(MP(backend, ranks=ranks), simulation, 10, None)
+                            self.assertNotIsInstance(caught.exception, policy.BackendRecommendationMismatch)
+                        finally:
+                            dependency.__code__ = original_code
+
+    def test_malformed_class_and_function_state_stays_fatal_with_inexact_state(self):
+        class MalformedClass:
+            pass
+
+        MalformedClass.__module__ = object()
+
+        class MalformedSlots:
+            __slots__ = ("value",)
+
+        MalformedSlots.__slots__ = (42,)
+
+        def malformed_defaults():
+            return 1
+
+        malformed_defaults.__defaults__ = (1,)
+        ForgedNamedtuple = collections.namedtuple("ForgedNamedtuple", ("value",))
+        ForgedNamedtuple._make.__func__.__module__ = "forged"
+        cases = (
+            (MalformedClass, "class internals are malformed"),
+            (MalformedSlots(), "object slots cannot be canonicalized exactly"),
+            (malformed_defaults, "function defaults cannot be canonicalized exactly"),
+            (ForgedNamedtuple, "not an authentic generated function"),
+        )
+        for value, message in cases:
+            with self.subTest(message=message):
+                references = []
+                context = policy._WORKLOAD_IDENTITY_REFERENCES.set(references)
+                try:
+                    with self.assertRaisesRegex(policy.BackendRecommendationError, message) as caught:
+                        policy._canonical(
+                            [np.random.randn, value],
+                            policy._CanonicalTraversal(allow_inexact=True),
+                        )
+                    self.assertTrue(references)
+                    self.assertNotIsInstance(caught.exception, policy._CannotCanonicalizeExactly)
+                finally:
+                    policy._WORKLOAD_IDENTITY_REFERENCES.reset(context)
+
+    def test_inexact_fallback_preserves_nested_integrity_failures(self):
+        class Holder:
+            def __init__(self, value):
+                self.value = value
+
+        class Spoof:
+            __code__ = (lambda: 1).__code__
+
+            def __call__(self):
+                return 2
+
+        simulation = Simulation(100)
+        simulation.geometry = [Holder([np.random.randn, Spoof()])]
+        with self.assertRaisesRegex(policy.BackendRecommendationError, "spoofed function code"):
+            policy.guard_run(MP("cuda"), simulation, 10, None)
+
+    def test_non_exact_projection_preserves_exact_state_and_opaque_positions(self):
+        class Opaque:
+            __slots__ = ()
+
+            def __call__(self):
+                return True
+
+        class OtherOpaque(Opaque):
+            __slots__ = ()
+
+        def fingerprint(value):
+            context = policy._WORKLOAD_IDENTITY_REFERENCES.set([])
+            try:
+                token = policy._canonical(
+                    value, policy._CanonicalTraversal(allow_inexact=True)
+                )
+                parts = []
+                projection = policy._workload_exact_projection(token, (), parts)
+                return (
+                    policy._sha256_json(token),
+                    policy._sha256_json(projection),
+                    policy._sha256_json(parts),
+                )
+            finally:
+                policy._WORKLOAD_IDENTITY_REFERENCES.reset(context)
+
+        first, second = Opaque(), Opaque()
+        baseline = fingerprint([first, 1])
+        replacement = fingerprint([second, 1])
+        self.assertNotEqual(baseline[0], replacement[0])
+        self.assertEqual(baseline[1:], replacement[1:])
+        for changed in ([1, first], [OtherOpaque(), 1], [first, second]):
+            with self.subTest(change=type(changed[0]).__name__):
+                result = fingerprint(changed)
+                self.assertNotEqual(baseline[1], result[1])
+                self.assertNotEqual(baseline[2], result[2])
+        exact_change = fingerprint([first, 2])
+        self.assertNotEqual(baseline[1], exact_change[1])
+        self.assertEqual(baseline[2], exact_change[2])
+        self.assertNotEqual(fingerprint([first, first])[1], fingerprint([first, second])[1])
+
+    def test_native_external_callable_uses_identity_retry(self):
+        class Opaque:
+            __slots__ = ()
+
+            def __call__(self, t):
+                return t
+
+        simulation = MeepSimulation(100)
+        simulation.fields = MeepFields()
+        manifest = json.dumps({
+            "schema": "gpmeep-fields-state-v2", "epoch": 0,
+            "external_source_count": 1,
+            "sources": [{"has_external_state": True}],
+        })
+        with mock.patch.object(policy, "_native_state_manifest", return_value=manifest), mock.patch.object(
+            policy, "_NATIVE_EXTERNAL_SOURCE_COLLECTOR", return_value=[Opaque()]
+        ) as collector:
+            with self.assertRaises(policy.BackendRecommendationMismatch) as caught:
+                policy.guard_run(MP("cuda"), simulation, 10, None)
+            self.assertFalse(caught.exception.telemetry["workload_fingerprint_exact"])
+            policy.acknowledge_backend_mismatch(caught.exception.challenge, "accept native opaque source")
+            collector.return_value = [Opaque()]
+            with self.assertRaises(policy.BackendRecommendationMismatch) as changed:
+                policy.guard_run(MP("cuda"), simulation, 10, None)
+            self.assertNotEqual(caught.exception.challenge, changed.exception.challenge)
+            policy.acknowledge_backend_mismatch(changed.exception.challenge, "accept replacement native source")
+            self.assertTrue(policy.guard_run(MP("cuda"), simulation, 10, None)["acknowledgement"])
+
+    def test_non_exact_collective_agreement_and_disagreement(self):
+        class Opaque:
+            __slots__ = ()
+
+            def __call__(self):
+                return True
+
+        state = {"disagreement": None, "remote_identity": "1" * 64}
+
+        def transform(record, records):
+            peer = json.loads(records[1])
+            if "device" in peer:
+                peer["device"]["identifier"] = "GPU-b"
+                peer["topology"]["device_identifier"] = "GPU-b"
+            if "workload_non_exact_parts" in peer:
+                # A different process necessarily has different identity tokens.
+                peer["workload_fingerprint"] = state["remote_identity"]
+                if state["disagreement"] == "exact":
+                    peer["workload_shared_fingerprint"] = "0" * 64
+                elif state["disagreement"] in ("type", "position", "set"):
+                    peer["workload_non_exact_parts"] = policy._sha256_json(
+                        state["disagreement"]
+                    )
+            records[1] = json.dumps(peer)
+            return records
+
+        simulation = Simulation(100)
+        callback = Opaque()
+        mp = MP("cuda", ranks=2, transform=transform)
+        with warnings.catch_warnings(record=True) as emitted:
+            warnings.simplefilter("always")
+            for disagreement in ("exact", "type", "position", "set"):
+                state["disagreement"] = disagreement
+                with self.subTest(disagreement=disagreement):
+                    with self.assertRaisesRegex(policy.BackendRecommendationError, "differ across MPI ranks"):
+                        policy.guard_run(mp, simulation, callback, None)
+            self.assertEqual(emitted, [])
+            state["disagreement"] = None
+            with self.assertRaises(policy.BackendRecommendationMismatch) as caught:
+                policy.guard_run(mp, simulation, callback, None)
+            policy.acknowledge_backend_mismatch(caught.exception.challenge, "collective identity retry")
+            accepted = policy.guard_run(mp, simulation, callback, None)
+            self.assertTrue(accepted["acknowledgement"])
+            self.assertFalse(accepted["workload_fingerprint_exact"])
+            # Matching MPI selections still compare the available exact state.
+            accepted = policy.guard_run(MP("cpu", ranks=2, transform=transform), Simulation(100), callback, None)
+            self.assertFalse(accepted["workload_fingerprint_exact"])
+            self.assertEqual(len(emitted), 1)
+            self.assertIs(emitted[0].category, policy.BackendRecommendationWarning)
+            self.assertIn("cannot be verified", str(emitted[0].message))
+
+        policy._reset_for_testing()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", policy.BackendRecommendationWarning)
+            with self.assertRaises(policy.BackendRecommendationMismatch) as caught:
+                policy.guard_run(mp, simulation, callback, None)
+            policy.acknowledge_backend_mismatch(caught.exception.challenge, "remote replacement changes retry")
+            state["remote_identity"] = "2" * 64
+            with self.assertRaises(policy.BackendRecommendationMismatch) as changed:
+                policy.guard_run(mp, simulation, callback, None)
+            self.assertNotEqual(changed.exception.challenge, caught.exception.challenge)
+
     def test_generator_backed_callable_instance_is_exact_and_stateful(self):
         callback_class = _production_gaussian_noise_source_class()
         first = callback_class(np.random.default_rng(8675309))
@@ -714,6 +1209,10 @@ class BackendPolicyTest(unittest.TestCase):
             )
 
     def setUp(self):
+        # Handshake and cache tests exercise the opt-in stopping mode.
+        mismatch_mode = mock.patch.dict(os.environ, {"MEEP_GPU_BACKEND_MISMATCH": "error"})
+        mismatch_mode.start()
+        self.addCleanup(mismatch_mode.stop)
         policy._reset_for_testing()
         self._trusted_meep_classes = policy._TRUSTED_MEEP_CLASSES
         self._trusted_meep_class_members = policy._TRUSTED_MEEP_CLASS_MEMBERS
@@ -1051,6 +1550,234 @@ class BackendPolicyTest(unittest.TestCase):
         with self.assertRaises(policy.BackendRecommendationMismatch):
             policy.guard_run(mp, Simulation(100), 10, None)
 
+    def test_process_scope_reuses_changed_workload_inputs(self):
+        mp = MP("cuda")
+        simulation = Simulation(100)
+        reason = "one process decision covers varying workloads"
+        with self.assertRaises(policy.BackendRecommendationMismatch) as caught:
+            policy.guard_run(mp, simulation, 10, None)
+        policy.acknowledge_backend_mismatch(
+            caught.exception.challenge, reason, scope="process"
+        )
+        accepted = policy.guard_run(mp, simulation, 10, None)
+        self.assertFalse(accepted["acknowledgement_reused_by_class"])
+        changed = Simulation(200)
+        changed.sources.append(Source())
+        changed.dft_objects.append(types.SimpleNamespace(freq=[1, 2]))
+        for owner, until in (
+            (simulation, 20),
+            (Simulation(200), 10),
+            (Simulation(100), 30),
+            (changed, lambda: True),
+        ):
+            with self.subTest(until=until, cells=owner.cell_size.x):
+                reused = policy.guard_run(mp, owner, until, None)
+                self.assertTrue(reused["acknowledgement"])
+                self.assertTrue(reused["acknowledgement_reused"])
+                self.assertTrue(reused["acknowledgement_reused_by_class"])
+                self.assertEqual(reused["acknowledgement_scope"], "process")
+                self.assertEqual(reused["acknowledgement_reason"], reason)
+                self.assertEqual(
+                    reused["acknowledgement_origin_cohort_digest"],
+                    caught.exception.challenge,
+                )
+                self.assertNotEqual(
+                    reused["acknowledgement_scope_digest"],
+                    accepted["acknowledgement_scope_digest"],
+                )
+        self.assertEqual(reused["recommendation_confidence"], "medium")
+        self.assertNotEqual(reused["transfer_bytes"], accepted["transfer_bytes"])
+        self.assertEqual(len(policy._ACKNOWLEDGED_PROCESS_POLICY_SCOPES), 1)
+
+    def test_process_scope_does_not_cover_other_policy_classes(self):
+        mp = MP("cuda")
+        simulation = Simulation(100)
+        with self.assertRaises(policy.BackendRecommendationMismatch) as caught:
+            policy.guard_run(mp, simulation, 10, None)
+        policy.acknowledge_backend_mismatch(
+            caught.exception.challenge, "reviewed original policy class", scope="process"
+        )
+        policy.guard_run(mp, simulation, 10, None)
+        # A changed recommendation that agrees with the selection needs no ack.
+        matched = policy.guard_run(mp, Simulation(1200), 20, None)
+        self.assertEqual(matched["recommended_backend"], "cuda")
+        self.assertFalse(matched["acknowledgement"])
+        # The opposite backend direction is a distinct mismatch class.
+        with self.assertRaises(policy.BackendRecommendationMismatch):
+            policy.guard_run(MP("cpu"), Simulation(1200), 20, None)
+        with mock.patch.object(
+            policy, "_policy_decision", return_value=("cpu", "other_reason", "high")
+        ):
+            with self.assertRaises(policy.BackendRecommendationMismatch):
+                policy.guard_run(mp, Simulation(100), 10, None)
+        with mock.patch.object(policy, "POLICY_VERSION", "test-other-policy"):
+            with self.assertRaises(policy.BackendRecommendationMismatch):
+                policy.guard_run(mp, Simulation(100), 10, None)
+        with self.assertRaises(policy.BackendRecommendationMismatch):
+            policy.guard_run(MP("cuda", identifier="GPU-b"), Simulation(100), 10, None)
+
+    def test_simulation_scope_still_requires_acknowledgement_for_changed_until(self):
+        mp = MP("cuda")
+        simulation = Simulation(100)
+        with self.assertRaises(policy.BackendRecommendationMismatch) as caught:
+            policy.guard_run(mp, simulation, 10, None)
+        policy.acknowledge_backend_mismatch(
+            caught.exception.challenge, "retain exact simulation policy inputs"
+        )
+        policy.guard_run(mp, simulation, 10, None)
+        reused = policy.guard_run(mp, simulation, 10, None)
+        self.assertTrue(reused["acknowledgement_reused"])
+        self.assertFalse(reused["acknowledgement_reused_by_class"])
+        with self.assertRaises(policy.BackendRecommendationMismatch):
+            policy.guard_run(mp, simulation, 20, None)
+
+    def test_process_scope_cache_disable_forces_challenge(self):
+        mp = MP("cuda")
+        simulation = Simulation(100)
+        with self.assertRaises(policy.BackendRecommendationMismatch) as caught:
+            policy.guard_run(mp, simulation, 10, None)
+        policy.acknowledge_backend_mismatch(
+            caught.exception.challenge, "process reuse disable regression", scope="process"
+        )
+        policy.guard_run(mp, simulation, 10, None)
+        with mock.patch.dict(os.environ, {"MEEP_GPU_DISABLE_BACKEND_ACK_SCOPE_CACHE": "1"}):
+            with self.assertRaises(policy.BackendRecommendationMismatch) as disabled:
+                policy.guard_run(mp, simulation, 20, None)
+            self.assertFalse(disabled.exception.telemetry["acknowledgement_scope_cache_enabled"])
+            policy.acknowledge_backend_mismatch(
+                disabled.exception.challenge, "disabled reuse allows exact retry", scope="process"
+            )
+            self.assertTrue(policy.guard_run(mp, simulation, 20, None)["acknowledgement"])
+            with self.assertRaises(policy.BackendRecommendationMismatch):
+                policy.guard_run(mp, Simulation(200), 30, None)
+
+    def test_environment_failure_is_never_covered_by_process_scope_or_warn(self):
+        mp = MP("cuda")
+        simulation = Simulation(100)
+        with self.assertRaises(policy.BackendRecommendationMismatch) as caught:
+            policy.guard_run(mp, simulation, 10, None)
+        policy.acknowledge_backend_mismatch(
+            caught.exception.challenge, "process acceptance excludes environment", scope="process"
+        )
+        policy.guard_run(mp, simulation, 10, None)
+        # Exhaust memory without changing the accepted device topology.
+        for mode in (None, "error", "warn"):
+            with self.subTest(mode=mode), mock.patch.dict(os.environ), warnings.catch_warnings(record=True) as emitted:
+                if mode is None:
+                    os.environ.pop("MEEP_GPU_BACKEND_MISMATCH", None)
+                else:
+                    os.environ["MEEP_GPU_BACKEND_MISMATCH"] = mode
+                warnings.simplefilter("always")
+                with self.assertRaises(policy.BackendEnvironmentError) as failed:
+                    policy.guard_run(mp, Simulation(100000), 10, None)
+                self.assertFalse(failed.exception.telemetry["acknowledgement"])
+                self.assertFalse(failed.exception.telemetry["acknowledgement_allowed"])
+                self.assertEqual(emitted, [])
+
+    def test_default_warn_accepts_once_per_class_and_records_telemetry(self):
+        mp = MP("cuda")
+        simulation = Simulation(100)
+        with mock.patch.dict(os.environ), warnings.catch_warnings(record=True) as emitted:
+            os.environ.pop("MEEP_GPU_BACKEND_MISMATCH", None)
+            warnings.simplefilter("always")
+            for owner, until in ((simulation, 10), (simulation, 20), (Simulation(200), 30)):
+                accepted = policy.guard_run(mp, owner, until, None)
+                self.assertEqual(accepted["selected_backend"], "cuda")
+                self.assertEqual(accepted["recommended_backend"], "cpu")
+                self.assertEqual(mp.gpu.requested_backend, "cuda")
+                self.assertTrue(accepted["acknowledgement"])
+                self.assertEqual(accepted["acknowledgement_scope"], "environment")
+                self.assertEqual(accepted["acknowledgement_reason"], "MEEP_GPU_BACKEND_MISMATCH unset (default warn)")
+                self.assertIsNone(accepted["policy_environment"]["MEEP_GPU_BACKEND_MISMATCH"])
+                self.assertFalse(accepted["acknowledgement_reused"])
+                self.assertFalse(accepted["acknowledgement_reused_by_class"])
+                self.assertEqual(owner._gpmeep_last_backend_recommendation, accepted)
+                self.assertEqual(policy.last_recommendation(), accepted)
+            self.assertEqual(len(emitted), 1)
+            self.assertIs(emitted[0].category, policy.BackendRecommendationWarning)
+            for expected in ("selected 'cuda'", "recommended 'cpu'", "hardware_crossover", "MEEP_GPU_BACKEND_MISMATCH=error"):
+                self.assertIn(expected, str(emitted[0].message))
+            policy.guard_run(MP("cuda", identifier="GPU-b"), Simulation(100), 10, None)
+            self.assertEqual(len(emitted), 2)
+            policy.guard_run(MP("cpu"), Simulation(1200), 20, None)
+            self.assertEqual(len(emitted), 3)
+            policy.guard_run(mp, simulation, 40, None)
+            self.assertEqual(len(emitted), 3)
+            # Explicit warn shares the warning budget, but keeps its own audit reason.
+            os.environ["MEEP_GPU_BACKEND_MISMATCH"] = "warn"
+            accepted = policy.guard_run(mp, simulation, 40, None)
+            self.assertEqual(accepted["acknowledgement_reason"], "MEEP_GPU_BACKEND_MISMATCH=warn")
+            self.assertEqual(len(emitted), 3)
+        self.assertIsNone(policy.pending_recommendation())
+        self.assertFalse(policy._ACKNOWLEDGED_PROCESS_POLICY_SCOPES)
+        self.assertFalse(policy._ACKNOWLEDGED_POLICY_SCOPES)
+
+    def test_environment_warn_accepts_once_per_class_and_records_telemetry(self):
+        mp = MP("cuda")
+        simulation = Simulation(100)
+        with mock.patch.dict(os.environ, {"MEEP_GPU_BACKEND_MISMATCH": "warn"}), warnings.catch_warnings(record=True) as emitted:
+            warnings.simplefilter("always")
+            for owner, until in ((simulation, 10), (simulation, 20), (Simulation(200), 30)):
+                accepted = policy.guard_run(mp, owner, until, None)
+                self.assertTrue(accepted["acknowledgement"])
+                self.assertEqual(accepted["acknowledgement_scope"], "environment")
+                self.assertEqual(accepted["acknowledgement_reason"], "MEEP_GPU_BACKEND_MISMATCH=warn")
+                self.assertFalse(accepted["acknowledgement_reused"])
+                self.assertFalse(accepted["acknowledgement_reused_by_class"])
+                self.assertEqual(accepted["policy_environment"]["MEEP_GPU_BACKEND_MISMATCH"], "warn")
+                self.assertEqual(owner._gpmeep_last_backend_recommendation, accepted)
+                self.assertEqual(policy.last_recommendation(), accepted)
+            self.assertEqual(len(emitted), 1)
+            self.assertIs(emitted[0].category, policy.BackendRecommendationWarning)
+            self.assertIsInstance(emitted[0].message, UserWarning)
+            message = str(emitted[0].message)
+            for expected in ("selected 'cuda'", "recommended 'cpu'", "hardware_crossover", "MEEP_GPU_BACKEND_MISMATCH=warn accepted"):
+                self.assertIn(expected, message)
+            policy.guard_run(MP("cuda", identifier="GPU-b"), Simulation(100), 10, None)
+            self.assertEqual(len(emitted), 2)
+            policy.guard_run(MP("cpu"), Simulation(1200), 20, None)
+            self.assertEqual(len(emitted), 3)
+            policy.guard_run(mp, simulation, 40, None)
+            self.assertEqual(len(emitted), 3)
+        self.assertIsNone(policy.pending_recommendation())
+        self.assertFalse(policy._ACKNOWLEDGED_PROCESS_POLICY_SCOPES)
+
+    def test_environment_warn_does_not_grant_reuse_after_opt_out(self):
+        mp = MP("cuda")
+        simulation = Simulation(100)
+        with self.assertRaises(policy.BackendRecommendationMismatch) as caught:
+            policy.guard_run(mp, simulation, 10, None)
+        with mock.patch.dict(os.environ, {"MEEP_GPU_BACKEND_MISMATCH": "warn"}):
+            with self.assertWarns(policy.BackendRecommendationWarning):
+                policy.guard_run(mp, simulation, 20, None)
+        self.assertIsNone(policy.pending_recommendation())
+        with self.assertRaises(policy.BackendRecommendationError):
+            policy.acknowledge_backend_mismatch(caught.exception.challenge, "old challenge is stale")
+        with self.assertRaises(policy.BackendRecommendationMismatch):
+            policy.guard_run(mp, simulation, 20, None)
+
+    def test_environment_mismatch_error_unset_and_invalid_values(self):
+        for mode in (None, "error", "", "WARN", "ignore"):
+            with self.subTest(mode=mode), mock.patch.dict(os.environ):
+                if mode is None:
+                    os.environ.pop("MEEP_GPU_BACKEND_MISMATCH", None)
+                else:
+                    os.environ["MEEP_GPU_BACKEND_MISMATCH"] = mode
+                if mode is None:
+                    with self.assertWarns(policy.BackendRecommendationWarning):
+                        accepted = policy.guard_run(MP("cuda"), Simulation(100), 10, None)
+                    self.assertTrue(accepted["acknowledgement"])
+                    self.assertIsNone(accepted["policy_environment"]["MEEP_GPU_BACKEND_MISMATCH"])
+                elif mode == "error":
+                    with self.assertRaises(policy.BackendRecommendationMismatch) as caught:
+                        policy.guard_run(MP("cuda"), Simulation(100), 10, None)
+                    self.assertFalse(caught.exception.telemetry["acknowledgement"])
+                    self.assertEqual(caught.exception.telemetry["policy_environment"]["MEEP_GPU_BACKEND_MISMATCH"], mode)
+                else:
+                    for backend in ("cpu", "cuda"):
+                        with self.assertRaisesRegex(policy.BackendRecommendationError, "MEEP_GPU_BACKEND_MISMATCH.*'error'.*'warn'"):
+                            policy.guard_run(MP(backend), Simulation(100), 10, None)
+
     def test_scope_cache_can_be_disabled_for_strict_same_binary_ablation(self):
         mp = MP("cuda")
         simulation = Simulation(100)
@@ -1140,6 +1867,8 @@ class BackendPolicyTest(unittest.TestCase):
         mp = MP("cuda")
         simulations = []
         for index in range(policy.MAXIMUM_ACKNOWLEDGED_POLICY_SCOPES + 3):
+            # Cell counts now share one class; device topology creates distinct ones.
+            mp = MP("cuda", identifier=f"GPU-{index}")
             simulation = Simulation(100 + index)
             simulations.append(simulation)
             with self.assertRaises(policy.BackendRecommendationMismatch) as mismatch:
@@ -1155,7 +1884,7 @@ class BackendPolicyTest(unittest.TestCase):
             policy.MAXIMUM_ACKNOWLEDGED_POLICY_SCOPES,
         )
         with self.assertRaises(policy.BackendRecommendationMismatch):
-            policy.guard_run(mp, simulations[0], 10, None)
+            policy.guard_run(MP("cuda", identifier="GPU-0"), simulations[0], 10, None)
         self.assertTrue(
             policy.guard_run(mp, simulations[-1], 10, None)[
                 "acknowledgement_reused"
@@ -2021,33 +2750,64 @@ class BackendPolicyTest(unittest.TestCase):
             )
         policy.acknowledge_backend_mismatch(
             first.exception.challenge,
-            "suspended generator must fail closed",
+            "generator transition must change the challenge",
         )
         next(generator)
         with self.assertRaisesRegex(
-            policy.BackendRecommendationError, "suspended or running generator"
+            policy._CannotCanonicalizeExactly, "suspended or running generator"
         ):
+            policy._canonical(generator)
+        with self.assertRaises(policy.BackendRecommendationMismatch) as changed:
             policy.guard_run(
                 mp, simulation, generator_callback, None, (generator_callback,)
             )
+        self.assertNotEqual(first.exception.challenge, changed.exception.challenge)
+        self.assertFalse(changed.exception.telemetry["workload_fingerprint_exact"])
+        policy.acknowledge_backend_mismatch(changed.exception.challenge, "accept opaque generator state")
+        self.assertTrue(policy.guard_run(
+            mp, simulation, generator_callback, None, (generator_callback,)
+        )["acknowledgement"])
 
-    def test_opaque_extension_style_callable_fails_closed(self):
+    def test_opaque_extension_style_callable_uses_identity_retry(self):
         class OpaqueCallable:
-            __slots__ = ()
+            __slots__ = ("__weakref__",)
 
             def __call__(self):
                 return True
 
+            def __repr__(self):
+                raise AssertionError("opaque workload repr must not be inspected")
+
         with self.assertRaisesRegex(
-            policy.BackendRecommendationError,
+            policy._CannotCanonicalizeExactly,
             "callable state cannot be canonicalized exactly",
         ):
-            policy.guard_run(
-                MP("cuda"),
-                Simulation(100),
-                OpaqueCallable(),
-                None,
-            )
+            policy._canonical(OpaqueCallable())
+
+        for scope in ("simulation", "process"):
+            with self.subTest(scope=scope):
+                policy._reset_for_testing()
+                simulation = Simulation(100)
+                callback = OpaqueCallable()
+                callback_reference = weakref.ref(callback)
+                simulation.sources[0].src.src_func = callback
+                with self.assertRaises(policy.BackendRecommendationMismatch) as first:
+                    policy.guard_run(MP("cuda"), simulation, 10, None)
+                policy.acknowledge_backend_mismatch(first.exception.challenge, "accept opaque callback", scope=scope)
+                simulation.sources[0].src.src_func = OpaqueCallable()
+                del callback
+                gc.collect()
+                self.assertIsNotNone(callback_reference())
+                with self.assertRaises(policy.BackendRecommendationMismatch) as changed:
+                    policy.guard_run(MP("cuda"), simulation, 10, None)
+                self.assertNotEqual(first.exception.challenge, changed.exception.challenge)
+                policy.acknowledge_backend_mismatch(changed.exception.challenge, "accept replacement callback", scope=scope)
+                accepted = policy.guard_run(MP("cuda"), simulation, 10, None)
+                self.assertTrue(accepted["acknowledgement"])
+                self.assertFalse(accepted["workload_fingerprint_exact"])
+                self.assertEqual(accepted["acknowledgement_scope"], scope)
+                self.assertEqual(accepted["acknowledgement_digest"], changed.exception.challenge)
+                self.assertEqual(policy.guard_run(MP("cpu"), simulation, 10, None)["selected_backend"], "cpu")
 
     def test_bound_builtin_owner_state_invalidates_acknowledgement(self):
         factories = (
@@ -3755,7 +4515,7 @@ class BackendPolicyTest(unittest.TestCase):
             return records
 
         mp = MP("cpu", ranks=2, transform=transform)
-        simulation = MeepSimulation(1200)
+        simulation = MeepSimulation(1280)
         simulation.sources = [IndexedSource({"rank": 0})]
         with self.assertRaises(policy.BackendRecommendationMismatch) as first:
             policy.guard_run(mp, simulation, 300, None)
@@ -4611,7 +5371,7 @@ class BackendPolicyTest(unittest.TestCase):
             first.exception.challenge, changed.exception.challenge
         )
 
-    def test_nested_module_state_fails_closed(self):
+    def test_nested_module_state_uses_identity_retry(self):
         module = types.ModuleType("gpmeep_nested_module")
         module.threshold = 1
         container = [module]
@@ -4632,16 +5392,25 @@ class BackendPolicyTest(unittest.TestCase):
             with self.subTest(callback=callback):
                 policy._reset_for_testing()
                 with self.assertRaisesRegex(
-                    policy.BackendRecommendationError,
+                    policy._CannotCanonicalizeExactly,
                     "nested module state cannot be canonicalized exactly",
                 ):
+                    policy._canonical(callback)
+                simulation = Simulation(100)
+                with self.assertRaises(policy.BackendRecommendationMismatch) as caught:
                     policy.guard_run(
                         MP("cuda"),
-                        Simulation(100),
+                        simulation,
                         callback,
                         None,
                         (callback,),
                     )
+                self.assertFalse(caught.exception.telemetry["workload_fingerprint_exact"])
+                self.assertIn("builtins.module", caught.exception.telemetry["workload_fingerprint_non_exact_types"])
+                policy.acknowledge_backend_mismatch(caught.exception.challenge, "accept opaque module dependency")
+                self.assertTrue(policy.guard_run(
+                    MP("cuda"), simulation, callback, None, (callback,)
+                )["acknowledgement"])
 
     def test_alias_shared_subgraph_and_cycle_topology_are_bound(self):
         class Empty:
@@ -4902,6 +5671,118 @@ class BackendPolicyTest(unittest.TestCase):
         ):
             policy.guard_run(MP("cpu", ranks=2, transform=transform), Simulation(100), 10, None)
 
+    def test_process_class_reuse_remains_collective_after_workload_changes(self):
+        state = {"disagreement": None}
+
+        def transform(record, records):
+            peer = json.loads(records[1])
+            if "device" in peer:
+                peer["device"]["identifier"] = "GPU-b"
+                peer["topology"]["device_identifier"] = "GPU-b"
+            if "reusable" in peer and state["disagreement"] == "cache":
+                peer["reusable"] = False
+            if "workload_fingerprint" in peer and state["disagreement"] == "workload":
+                peer["workload_fingerprint"] = "0" * 64
+            records[1] = json.dumps(peer)
+            return records
+
+        mp = MP("cuda", ranks=2, transform=transform)
+        simulation = Simulation(100)
+        reason = "collective process class acceptance"
+        with self.assertRaises(policy.BackendRecommendationMismatch) as caught:
+            policy.guard_run(mp, simulation, 10, None)
+        policy.acknowledge_backend_mismatch(caught.exception.challenge, reason, scope="process")
+        policy.guard_run(mp, simulation, 10, None)
+        reused = policy.guard_run(mp, Simulation(200), 20, None)
+        self.assertTrue(reused["workload_fingerprint_evaluated"])
+        self.assertTrue(reused["acknowledgement_reused_by_class"])
+        self.assertTrue(reused["acknowledgement_reused"])
+        self.assertEqual(reused["acknowledgement_scope"], "process")
+        self.assertEqual(reused["acknowledgement_reason"], reason)
+        self.assertEqual(reused["acknowledgement_origin_cohort_digest"], caught.exception.challenge)
+        for disagreement, message in (
+            ("cache", "scope cache differs across MPI ranks"),
+            ("workload", "workload fingerprints differ across MPI ranks"),
+        ):
+            state["disagreement"] = disagreement
+            with self.subTest(disagreement=disagreement):
+                with self.assertRaisesRegex(policy.BackendRecommendationError, message):
+                    policy.guard_run(mp, Simulation(300), 30, None)
+
+    def test_environment_warn_keeps_collective_workload_validation(self):
+        state = {"diverge": False}
+
+        def transform(record, records):
+            peer = json.loads(records[1])
+            if "device" in peer:
+                peer["device"]["identifier"] = "GPU-b"
+                peer["topology"]["device_identifier"] = "GPU-b"
+            if "workload_fingerprint" in peer and state["diverge"]:
+                peer["workload_fingerprint"] = "0" * 64
+            records[1] = json.dumps(peer)
+            return records
+
+        for mode in (None, "warn"):
+            policy._reset_for_testing()
+            mp = MP("cuda", ranks=2, transform=transform)
+            with mock.patch.dict(os.environ), warnings.catch_warnings(record=True) as emitted:
+                if mode is None:
+                    os.environ.pop("MEEP_GPU_BACKEND_MISMATCH", None)
+                else:
+                    os.environ["MEEP_GPU_BACKEND_MISMATCH"] = mode
+                warnings.simplefilter("always")
+                # A failed collective must not consume the warning for this class.
+                state["diverge"] = True
+                with self.assertRaisesRegex(policy.BackendRecommendationError, "workload fingerprints differ across MPI ranks"):
+                    policy.guard_run(mp, Simulation(100), 10, None)
+                self.assertEqual(emitted, [])
+                state["diverge"] = False
+                for until in (10, 20):
+                    accepted = policy.guard_run(mp, Simulation(100), until, None)
+                    self.assertTrue(accepted["workload_fingerprint_evaluated"])
+                    self.assertTrue(accepted["acknowledgement"])
+                    self.assertEqual(accepted["acknowledgement_reason"], "MEEP_GPU_BACKEND_MISMATCH unset (default warn)" if mode is None else "MEEP_GPU_BACKEND_MISMATCH=warn")
+                    self.assertFalse(accepted["acknowledgement_reused"])
+                    self.assertEqual(accepted["acknowledgement_scope"], "environment")
+                self.assertEqual(len(emitted), 1)
+
+    def test_environment_mismatch_mode_rank_disagreement_fails_collectively(self):
+        for peer_mode in ("error", None, "invalid"):
+            def transform(record, records):
+                peer = json.loads(records[1])
+                if peer_mode == "invalid" and "device" in peer:
+                    peer = policy._preflight_failure_record(
+                        policy.BackendRecommendationError(
+                            "MEEP_GPU_BACKEND_MISMATCH must be unset, 'error', or 'warn'"
+                        )
+                    )
+                elif "mismatch_mode" in peer:
+                    peer["mismatch_mode"] = "warn" if peer_mode is None else peer_mode
+                    peer["mismatch_mode_explicit"] = peer_mode is not None
+                records[1] = json.dumps(peer)
+                return records
+
+            with self.subTest(peer_mode=peer_mode), mock.patch.dict(
+                os.environ, {"MEEP_GPU_BACKEND_MISMATCH": "warn"}
+            ), warnings.catch_warnings(record=True) as emitted:
+                with self.assertRaisesRegex(policy.BackendRecommendationError, "MEEP_GPU_BACKEND_MISMATCH"):
+                    policy.guard_run(MP("cpu", ranks=2, transform=transform), Simulation(100), 10, None)
+                self.assertEqual(emitted, [])
+
+    def test_mismatch_control_record_requires_normalized_mode(self):
+        for mode, explicit in ((None, False), ("invalid", True), ("warn", None), ("error", False)):
+            def transform(record, records):
+                peer = json.loads(records[1])
+                if "mismatch_mode" in peer:
+                    peer["mismatch_mode"] = mode
+                    peer["mismatch_mode_explicit"] = explicit
+                records[1] = json.dumps(peer)
+                return records
+
+            with self.subTest(mode=mode, explicit=explicit):
+                with self.assertRaisesRegex(policy.BackendRecommendationError, "control record is malformed"):
+                    policy.guard_run(MP("cpu", ranks=2, transform=transform), Simulation(100), 10, None)
+
     def test_acknowledgement_rank_disagreement_fails_closed(self):
         state = {"mutate_ack": False}
 
@@ -5015,7 +5896,7 @@ class BackendPolicyTest(unittest.TestCase):
 
     def test_cpu_duplicate_rank_device_mapping_runs_without_acknowledgement(self):
         mp = MP("cpu", ranks=2)
-        simulation = Simulation(1200)
+        simulation = Simulation(1280)
         accepted = policy.guard_run(mp, simulation, 20, None)
         self.assertEqual(accepted["selected_backend"], "cpu")
         self.assertEqual(accepted["recommended_backend"], "cpu")

@@ -214,11 +214,11 @@ def verify_audit(audit, report, plan_sha256):
                   "findings", "checks", "reviewer", "audit_id"}, "independent publication audit")
     unsigned = dict(audit)
     audit_id = unsigned.pop("audit_id")
-    require(audit_id == digest(canonical(unsigned)), "independent audit content identity differs")
+    require(audit_id == digest(canonical(unsigned)), "external audit content identity differs")
     require(audit["schema"] == "gpmeep-v110-publication-audit-v1" and audit["state"] == "GO",
             "independent publication audit is not GO")
     require(audit["plan_sha256"] == plan_sha256 and audit["review_report_id"] == report["report_id"] and
-            audit["implementation"] == report["implementation"], "independent audit is stale")
+            audit["implementation"] == report["implementation"], "external audit is stale")
     require(audit["findings"] == {"critical": 0, "high": 0, "medium": 0}, "publication findings remain open")
     require(all(type(value) is int for value in audit["findings"].values()), "invalid finding counts")
     require(audit["checks"] == {"documentation_and_media_reviewed": True,

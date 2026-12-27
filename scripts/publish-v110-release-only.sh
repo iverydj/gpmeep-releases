@@ -183,7 +183,7 @@ verify_audited_implementation() {
 }
 verify_audited_implementation
 [[ "$(/usr/bin/jq -er '.github_cli.version' "$EXTERNAL_AUDIT")" == "$APPROVED_GH_VERSION" \
-   && "$(/usr/bin/jq -er '.github_cli.sha256' "$EXTERNAL_AUDIT")" == "$AUDITED_GH_SHA256" ]] || { printf '%s\n' 'error: independent audit does not approve the fixed GitHub CLI' >&2; exit 1; }
+   && "$(/usr/bin/jq -er '.github_cli.sha256' "$EXTERNAL_AUDIT")" == "$AUDITED_GH_SHA256" ]] || { printf '%s\n' 'error: external audit does not approve the fixed GitHub CLI' >&2; exit 1; }
 
 SOURCE_COMMIT=$(/usr/bin/jq -er '.source_commit' "$SOURCE_AUTHORITY")
 SOURCE_TREE=$(/usr/bin/jq -er '.source_tree' "$SOURCE_AUTHORITY")

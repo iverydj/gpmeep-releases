@@ -4291,7 +4291,7 @@ class RunnerSelfTest(unittest.TestCase):
             for path in (repo / "python" / "examples").rglob(suffix)
         )
         self.assertSetEqual(materialized, expected)
-        self.assertEqual(len(cases), 210)
+        self.assertEqual(len(cases), 212)
         self.assertFalse(any(path.startswith("scheme/") for path in materialized))
 
     def test_checked_in_manifest_has_structured_compute_and_coverage_scope(self):
@@ -5382,7 +5382,7 @@ class RunnerSelfTest(unittest.TestCase):
             if case["kind"] == "unittest"
             and case["disposition"] == "run"
         ]
-        self.assertEqual(len(runnable), 74)
+        self.assertEqual(len(runnable), 76)
         total_identities = 0
         for case in runnable:
             with self.subTest(path=case["path"]):
@@ -5393,7 +5393,7 @@ class RunnerSelfTest(unittest.TestCase):
                 self.assertEqual(contract.get("count"), len(identities))
                 self.assertEqual(len(set(identities)), len(identities))
                 total_identities += len(identities)
-        self.assertEqual(total_identities, 507)
+        self.assertEqual(total_identities, 606)
 
 
 if __name__ == "__main__":

@@ -135,8 +135,10 @@ struct boundary_statistics {
 // means ready before preparation and not ready afterwards, without inferring
 // which underlying predicate changed. Rebuild attempts count path entry.
 // prepared_arrays counts successful ensure-span calls, including partial work
-// in a failed preparation. prepare_host_nanoseconds includes any host waiting
-// or uploads inside preparation; it is not device time and overlaps Boundaries.
+// in a failed preparation. prepare_calls includes reuse; prepare_reuses counts
+// complete preparations reused without clock reads or ensure-span calls.
+// prepare_host_nanoseconds times only preparations actually carried out,
+// including host waiting/uploads; it is not device time and overlaps Boundaries.
 // Plan counters cover successful individual plan submissions (or empty plans),
 // not completion or the separate combined MPI boundary-phase graph API.
 struct boundary_execution_statistics {
@@ -161,6 +163,7 @@ struct boundary_execution_statistics {
   std::uint64_t span_cache_hits;
   std::uint64_t span_cache_misses;
   std::uint64_t span_cache_bypasses;
+  std::uint64_t prepare_reuses;
 };
 
 // Selected paths after successful setup in a CUDA material-phasing step.

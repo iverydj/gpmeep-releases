@@ -432,7 +432,7 @@ class V110InversionExperimentSampleTest(unittest.TestCase):
             "                'acknowledgement_scope_digest': 'a' * 64,\n"
             "                'workload_fingerprint_evaluated': exact_ack,\n"
             "                'workload_fingerprint': 'c' * 64 if exact_ack else '',\n"
-            "                'recommendation_policy_version': 'gpmeep-v110-explicit-backend-guard-v24',\n"
+            "                'recommendation_policy_version': 'gpmeep-v110-explicit-backend-guard-v32',\n"
             "                'mpi_topology_digest': 'b' * 64,\n"
             "                'acknowledgement_digest': 'd' * 64 if exact_ack else '',\n"
             "            }\n"
@@ -449,7 +449,7 @@ class V110InversionExperimentSampleTest(unittest.TestCase):
             "                'acknowledgement_scope_cache_enabled': not scope_cache_disabled,\n"
             "                'acknowledgement_scope_digest': 'a' * 64,\n"
             "                'workload_fingerprint_evaluated': False, 'workload_fingerprint': '',\n"
-            "                'recommendation_policy_version': 'gpmeep-v110-explicit-backend-guard-v24',\n"
+            "                'recommendation_policy_version': 'gpmeep-v110-explicit-backend-guard-v32',\n"
             "                'mpi_topology_digest': 'b' * 64, 'acknowledgement_digest': '',\n"
             "            }\n"
             "        time.sleep(delay * float(until))\n"
@@ -1026,7 +1026,7 @@ class V110InversionExperimentSampleTest(unittest.TestCase):
                 "workload_fingerprint_evaluated": True,
                 "workload_fingerprint": "b" * 64,
                 "recommendation_policy_version": (
-                    "gpmeep-v110-explicit-backend-guard-v24"
+                    "gpmeep-v110-explicit-backend-guard-v32"
                 ),
                 "mpi_topology_digest": "c" * 64,
                 "acknowledgement_digest": "d" * 64,
@@ -1081,7 +1081,7 @@ class V110InversionExperimentSampleTest(unittest.TestCase):
             "workload_fingerprint_evaluated": True,
             "workload_fingerprint": "b" * 64,
             "recommendation_policy_version": (
-                "gpmeep-v110-explicit-backend-guard-v24"
+                "gpmeep-v110-explicit-backend-guard-v32"
             ),
             "mpi_topology_digest": "c" * 64,
             "acknowledgement_digest": "d" * 64,

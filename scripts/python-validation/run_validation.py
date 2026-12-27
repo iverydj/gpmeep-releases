@@ -1362,6 +1362,37 @@ def validate_coverage_graph(cases: list[dict[str, Any]]) -> None:
                 )
 
 
+def case_execution_contract(
+    case: dict[str, Any], backend: str
+) -> dict[str, Any]:
+    """Resolve the suite backend without allowing a case to weaken its scope."""
+    contract = case.get("execution", {
+        "backend": "suite", "omp_num_threads": 1, "omp_dynamic": False,
+    })
+    if (
+        not isinstance(contract, dict)
+        or set(contract) != {"backend", "omp_num_threads", "omp_dynamic"}
+        or contract.get("backend") not in ("cpu", "suite")
+        or type(contract.get("omp_num_threads")) is not int
+        or contract["omp_num_threads"] <= 0
+        or contract.get("omp_dynamic") is not False
+        or (
+            contract.get("backend") == "cpu"
+            and (
+                case.get("compute_scope") != "host_only"
+                or case.get("gpu_contract") != "none"
+            )
+        )
+    ):
+        raise ManifestError(
+            f"{case.get('path')}: execution requires backend 'suite' or 'cpu' "
+            "(CPU only for host_only with gpu_contract none), "
+            "positive integer omp_num_threads, omp_dynamic false, and "
+            "a gpu_contract consistent with compute_scope"
+        )
+    return {**contract, "backend": "cpu" if contract["backend"] == "cpu" else backend}
+
+
 def validate_case(
     case: dict[str, Any],
     repo: pathlib.Path,
@@ -1438,6 +1469,7 @@ def validate_case(
             raise ManifestError(
                 f"{path}: host_only runnable case requires gpu_contract none"
             )
+        case_execution_contract(case, "cpu")
         required_cuda_call_counters = case.get(
             "required_cuda_call_counters", []
         )
@@ -2121,6 +2153,7 @@ def verify_backend_contract(
     site_guard_expected: bool = False,
     gpu_observation: dict[str, Any] | None = None,
 ) -> tuple[bool, list[str]]:
+    backend = case_execution_contract(case, backend)["backend"]
     problems: list[str] = []
     if stats.get("capture_status") != "captured":
         return False, [f"GPU evidence was not captured ({stats.get('capture_status')})"]
@@ -4915,6 +4948,8 @@ def run_backend(
     backend_acknowledgement_reason: str | None = None,
     gpu_observation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    execution = case_execution_contract(case, backend)
+    backend = execution["backend"]
     safe_id = case_directory_id(case["id"])
     case_dir = result_dir / "runs" / safe_id / backend
     work_dir = case_dir / "work"
@@ -4992,7 +5027,7 @@ def run_backend(
             "GPMEEP_VALIDATION_EXPECTED_BACKEND": backend,
             "GPMEEP_VALIDATION_RUN_NONCE": run_nonce,
             "GPMEEP_VALIDATION_BUILD_RECEIPT_ID": expected_runtime["receipt_id"],
-            "OMP_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": str(execution["omp_num_threads"]),
             "OMP_DYNAMIC": "FALSE",
             "OMP_PROC_BIND": "FALSE",
         }
@@ -5856,7 +5891,11 @@ def main(argv: list[str] | None = None) -> int:
             result["missing_dependencies"] = missing
             results.append(result)
             continue
-        for backend in backends:
+        case_backends = dict.fromkeys(
+            case_execution_contract(case, backend)["backend"]
+            for backend in backends
+        )
+        for backend in case_backends:
             result["runs"][backend] = run_backend(
                 case, backend, repo, python, build_python, hook_dir, output,
                 start_snapshot["runtime_contract"],

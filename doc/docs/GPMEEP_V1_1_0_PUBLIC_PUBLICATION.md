@@ -107,9 +107,9 @@ the live private/public identities, advertised public refs, original tag and
 private release/asset attestations. Both modes are read-only. Neither output
 authorizes publication.
 
-## Independent review and execution
+## External review and execution
 
-An independent reviewer must review the pinned implementation, exact plan and
+An external reviewer must review the pinned implementation, exact plan and
 review report, document content and media, the public remote's advertised refs
 and potentially accessible cached/PR objects, and the original package authority.
 The externally supplied audit has schema `gpmeep-v110-publication-audit-v1`,
@@ -125,12 +125,12 @@ counts under `findings`. Its `checks` object contains exactly four true booleans
 `audit_id` is SHA-256 of canonical JSON without `audit_id`, using sorted keys,
 compact separators, UTF-8 and `ensure_ascii=False`. Pass the separately trusted
 SHA-256 of the complete audit file. A matching hash is a binding, not a substitute
-for independent review; do not self-issue a GO result to bypass that requirement.
+for external review; do not self-issue a GO result to bypass that requirement.
 
 ```sh
 .envs/gpmeep-v1.1-test/bin/python3.11 -I -S scripts/publish-v110-public.py \
   --plan /path/to/private-plan.json --plan-sha256 PLAN_SHA256 \
-  --audit /path/to/independent-audit.json --audit-sha256 AUDIT_SHA256 \
+  --audit /path/to/external-audit.json --audit-sha256 AUDIT_SHA256 \
   --execute --output /path/to/new-publication-result.json
 ```
 
